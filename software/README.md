@@ -44,6 +44,8 @@ pio device monitor
 
 M0 验收标准：工程可下载运行，时钟初始化完成，串口稳定打印；并跑通平台自带 `ble-usb-cdc-ch58x` 示例确认 BLE 与 USB CDC 组合可用。
 
+传输协议采用“逻辑帧独立于物理通道”的方式：USB CDC 的字节流和 BLE 的通知/写请求都在 BSP transport 层接入，core protocol 只处理统一的逻辑帧；逻辑帧最大 payload 为 240B，但完整逻辑帧可跨多个 BLE 或 USB 传输包。BLE MTU、最小载荷和分片阈值必须经 M0 板级实测后回填，USB 不假定固定包边界。
+
 ## 开工前必看
 
 1. [PROJECT.md](./PROJECT.md)：架构、协议、Flash 分区、数据结构、里程碑与风险，是写代码时的规格依据；

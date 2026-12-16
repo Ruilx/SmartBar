@@ -8,7 +8,7 @@
 2. core 与 app 中禁止出现寄存器地址、厂商库硬件头文件以外的直连操作，换芯片只允许改 bsp 与 platform；
 3. 一期不引入 RTOS。BLE 库自带的 TMOS 是协作式调度，主循环必须周期调用 `TMOS_SystemProcess()`；任何任务、handler、驱动都禁止阻塞等待，长操作拆成状态机分片推进；
 4. 全局只有一个写事务 `g_txn`，并发写请求回 `ERR_BUSY`，禁止新增第二套事务上下文；
-5. transport 双通道（BLE/USB）必须实现统一的 `init / poll / send` 接口，协议层不得出现通道判断分支；
+5. transport 双通道（BLE/USB）必须实现统一的 `init / poll / send` 接口，协议层不得出现通道判断分支；Vendor SDK、GATT 和 USB CDC 差异只允许出现在 `bsp/transport`，逻辑帧拆分和组装不得散落到业务 handler；
 6. 命令接入只改静态分发表 `g_cmd_table`，禁止在分发器里写业务分支；
 7. ACK/NACK 一律由分发层拼装，handler 只返回 `err_code_t`，业务代码不得自行组应答帧；
 8. 中断服务程序只允许填 ringbuffer、置标志、向事件队列入队，禁止在 ISR 中做 Flash 操作、刷屏、解析帧或长计算；

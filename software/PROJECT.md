@@ -41,13 +41,14 @@ I2C 工作在 100kHz、4.7kΩ 上拉。GPIO 共 20 个且已全部用完，不�
 firmware/
 ├── platform/ch582/        # 启动、时钟、内部 DC-DC、链接脚本
 ├── bsp/                   # 板级驱动，全部硬件知识只活在这一层
+│   ├── transport/         # usb_cdc、ble_gatt 两个平台适配实现
 │   ├── lcd_nv3007         # 矩形写屏，4KiB 分块推送
 │   ├── flash_w25q         # 块/扇区擦除、页编程、连续读
 │   ├── ds1307 / aht30 / veml6040
 │   ├── ws2812_tmr1_dma / buzzer / backlight
 │   └── button_pb22        # 消抖与短按/长按/双击状态机
 ├── core/
-│   ├── transport/         # usb_cdc、ble_gatt 两个实现，同一接口
+│   ├── transport/         # 双通道统一 init/poll/send 接口
 │   ├── protocol/          # framer 定帧校验、cmd_dispatch 分发表
 │   ├── storage/           # 分区、索引 A/B、资源池、写事务、GC
 │   ├── font/              # UTF-8 解码、二分查表、缺字事件
@@ -59,7 +60,8 @@ firmware/
 └── tests/                 # 纯逻辑抽离，PC 端编译单测
 ```
 
-- transport 抽象：双通道统一 `init / poll / send` 三个接口，通道差异只在驱动层屏蔽；
+- transport 抽象：双通道统一 `init / poll / send` 三个接口，BLE 和 USB 的 Vendor SDK、GATT、CDC 差异只在 `bsp/transport` 实现；
+- `core/transport` 只定义通道无关接口和通道实例语义，不引用寄存器地址或厂商库头文件；
 - `cmd_dispatch` 是静态分发表，做 CMD 到处理函数的函数指针映射；新增命令只改表，不动分发器；
 - 应用层不直接碰寄存器，所有硬件操作收敛在 bsp，保证 core 与 app 可在 PC 端编译测试。
 
@@ -92,8 +94,14 @@ firmware/
 - SOF 固定 `0xAA 0x55`；头部合计 6B，全网小端；
 - CMD 高 4 位为命令类、低 4 位为子码；
 - 线路校验 CRC-16/CCITT-FALSE（poly `0x1021`、init `0xFFFF`），一期可先占位、M7 前启用；
-- `FRAME_MAX_PAYLOAD = 240`：BLE MTU 247 时有效载荷 244，留 4B 余量；帧缓冲 `FRAME_BUF_SIZE = 256`；
-- BLE、USB 同帧同解析器。BLE 兜底单包 20B、协商后 244B；USB 全速 bulk 每包 64B 但 CDC 无消息边界，靠 SOF 与 LEN 定帧；W25Q64 页大小 256B 与包长没有因果关系；
+- `FRAME_MAX_PAYLOAD = 240`，完整逻辑帧最大 248B，帧缓冲 `FRAME_BUF_SIZE = 256`；
+- 逻辑帧是应用协议单位，与 BLE 单次通知或 USB 单次传输包无关；
+- USB CDC 是字节流，任意长度接收后喂同一 framer，靠 SOF 与 LEN 定帧，不假定 USB 64B 包边界；
+- BLE 单次通知或写请求仍受 GATT MTU 限制：兜底按 SDK 实测的最小安全长度分片，协商后按实际通知载荷分片；
+- BLE 分片只由 `bsp/transport/ble_gatt` 实现，由应用字节流拼成 ringbuffer；协议层只看到完整逻辑帧，不解析 BLE Notification 包边界；
+- BLE 分片边界不得改变逻辑帧的 SOF、LEN、SEQ 或 CRC；任何部分帧在下一次完整接收后继续拼接；
+- USB 和 BLE 收到完整逻辑帧后走同一 `frame_ctx_t`、CRC 校验和分发表；
+- BLE 协商后最大通知载荷、最小兜底长度以及是否使用分片发送均为 M0 待实测项；不得在 M0 前写死假定；
 - 每通道接收 ringbuffer 1KiB（`TRANSPORT_RB_SIZE = 1024`）。
 
 ### 3.2 命令分类
@@ -110,6 +118,22 @@ firmware/
 | REPORT | 0xFx | 设备异步上报 |
 
 上报子码：F0 ACK、F1 NACK、F2 按键、F3 传感器、F4 缺字、F5 状态告警。同步命令执行完即回 ACK/NACK；传感器、缺字这类拿不到即时结果的命令先 ACK 受理，数据就绪后用 0xFx 异步上报。
+
+### 3.2.1 命令载荷规则
+
+- DISP、RES 等业务子码的具体结构一律放在对应 payload 中，不把 USB 或 BLE 包边界嵌入业务协议；
+- 所有业务字段统一小端，使用显式序列化函数逐字段读写，不直接 cast 接收缓冲；
+- `DISP` 采用矩形切块直推：每帧携带矩形坐标、像素格式、像素数据长度和最多可装入逻辑帧的像素数据；完整矩形可跨多个逻辑帧，切块不落外部 Flash；
+- 推荐的矩形切块字段是 `x/y/width/height` 各 2B、小端，以及 1B `pixfmt`、1B `strip_index`、2B `data_len`，剩余 payload 装像素数据。最终字段在板级切片演示后落定，编码期不得扩写未约定字段；
+- `RES` 事务只保留全局唯一上下文，不缓存 DATA 包体：
+  - `BEGIN`：携带 `txn_id`、目标分区/类型、资源对象或配置目标、总长度和预期 CRC32；
+  - `DATA`：携带 `txn_id`、连续字节偏移 `offset`、分片长度 `data_len` 和紧随其后的字节流；
+  - `END`：携带 `txn_id` 和最终 CRC32；整包通过后提交索引或配置槽；
+  - `CANCEL`：携带 `txn_id`，主动终止并释放暂存账目；
+- `DATA.offset` 必须与已接收长度完全衔接；重复帧按相同 seq 做幂等重试，偏移不连续或片号冲突即 NACK，不接受宽容补洞；
+- 单个逻辑帧的 RES DATA 能携带的字节数受 240B Payload 限制；完整资源可以跨任意多帧，但不能假定一个逻辑帧等于 256B 或 W25Q64 页；
+- 一帧数据不允许横跨业务边界；超出逻辑帧剩余容量的矩形或资源数据由上位机继续切成下一帧；
+- ACK/NACK 的 `echo_seq` 为所执行逻辑帧的帧 SEQ，不是底层 BLE Notification 的分片序号。
 
 ### 3.3 错误码
 
@@ -284,6 +308,23 @@ GPIO 中断只负责唤醒，主循环每 10ms 调 `key_poll()` 去抖与迁移�
 | M6 外设收口 | 按键、蜂鸣器、WS2812、传感器、RTC 对时 | 0xFx 异步事件全部可上报 | 未开始 |
 | M7 稳定性 | 启用 CRC16、长跑压力、功耗实测 | 对齐 500mA/1mA，连续运行无复位 | 未开始 |
 
+### 10.1 硬件渐进点测顺序
+
+基础焊接平台完成后按独立功能逐项验收，不要求首板一次下载最终固件：
+
+1. 程序下载、时钟、printf 和看门狗基础工程；
+2. NV3007 引脚、时序、写窗口和测试图；
+3. W25Q64 读写、扇区擦除、页编程和掉电复读；
+4. DS1307 走时、读写和上电保持；
+5. AHT30、VEML6040 I2C 识别与单次读取；
+6. PB22 去抖、短按、双击、普通长按和开关机长按；
+7. 蜂鸣器、背光和 WS2812 各自独立点测；
+8. USB CDC 枚举、收发和跨包逻辑帧；
+9. BLE 广播、连接、MTU 协商、通知/写请求和断连重连；
+10. 最后组装协议、存储、场景、外设和终产品固件；
+
+每项只在独立验证通过后进入下一项；发现引脚、时序、极性或中断冲突时，以原理图和实测结果更新 PROJECT.md、对应 BSP 和飞书调试记录。
+
 ## 11. M0 板级核实清单
 
 ### 工具链与 SDK
@@ -293,6 +334,8 @@ GPIO 中断只负责唤醒，主循环每 10ms 调 `key_poll()` 去抖与迁移�
 - [ ] 核实 TMOS 与超级循环共存：主循环调 `TMOS_SystemProcess()`，应用逻辑不得阻塞
 - [ ] WCH-LinkE 经 TCK/TIO 验证烧录与 GDB 源码调试
 - [ ] 确定 printf 出口与时钟树初始化，串口稳定打印作为 M0 验收
+- [ ] 实测 BLE 最小可用通知/写请求载荷、协商后的最大载荷与分片阈值，回填 BSP transport 常量；
+- [ ] 用 USB CDC 和 BLE 各自验证跨包逻辑帧拼接、坏 SOF、截断帧和乱序重传；
 
 ### 时钟与 BLE 稳定性（最高风险）
 
@@ -346,7 +389,7 @@ GPIO 中断只负责唤醒，主循环每 10ms 调 `key_poll()` 去抖与迁移�
 1. 平台风险（已降级）：platform-ch32v 社区维护、更新可能滞后官方，但 CH582 支持成熟，M0 锁版本 spike，MounRiver 兜底；
 2. 内存风险（保留）：BLE 库闭源不可单步，Flash 占用约 136~192KiB、峰值 SRAM 未知，以 map 文件回填；
 3. 时钟风险（最高优先）：本板无外部 32.768kHz 晶振，内部 32kHz RC 可能导致 BLE 偶发断连（0x08），M2 长连压测，软件校准加重连重试兜底；
-4. 待定工程项：续传协议字段、GC 触发水位线、字库扩展区淘汰策略、USB 枚举是否定稿 CDC，编码期逐项收口。
+4. 待定工程项：BLE 实际 MTU 与通知载荷、续传协议字段、GC 触发水位线、字库扩展区淘汰策略、USB 枚举是否定稿 CDC，编码期逐项收口。
 
 ## 13. 二期与暂不实现项
 
