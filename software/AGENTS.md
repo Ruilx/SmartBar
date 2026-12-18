@@ -35,14 +35,16 @@
 4. 每个落盘结构必须带 magic、version、CRC，magic 取值沿用 `flash_layout.h` 既定定义，不发明新魔印；
 5. 结构体尺寸属于规格的一部分，调整字段后必须同步更新 PROJECT.md 第 7 章的尺寸表与 SRAM 预算影响评估；
 6. 预留字节初始化为 0，读取时不解释其含义，为后续版本兼容保留；
-7. `product_id` 按普通小端 u16 枚举序列化，禁止使用 C 位域（`:n`）语法或自行移位拆位；新增量产型号在 `0x0001` 起的枚举尾部登记，工程样机一律从 `0x8000` 起分配，`0x0000` 与最高位内外归属语义不得复用。
+7. `product_id` 按普通小端 u16 枚举序列化，禁止使用 C 位域（`:n`）语法或自行移位拆位；新增量产型号在 `0x0001` 起的枚举尾部登记，工程样机一律从 `0x8000` 起分配，`0x0000` 与最高位内外归属语义不得复用；
+8. 精灵三类落盘/常驻结构尺寸是规格红线，必须各加 `_Static_assert`：`sprite_def_t==128`（描述槽定长）、`scene_desc_t==32`、`scene_sprite_t==40`、`sprite_runtime_t` 按 32B/个封顶；场景实例坐标用 `int16_t x/y` 以表达负坐标，槽号/块号用 u16、空槽统一 `0xFFFF`；`transform` 与一切 flags 一律用移位宏（如 `SPRITE_XFORM_*`、`SPRITE_FLAG_*`），禁止 C 位域语法；`pixfmt` 与 `palette_id` 是两个独立 u8 字段，不得合并编码。
 
 ## 4. 内存纪律
 
 - 以静态分配和栈上缓冲为主，不引入 `malloc/free` 等堆分配；如确有动态内存需求，先更新 PROJECT.md 并评审后再动；
 - 大缓冲一律复用既有预算（搬运缓存 4KiB、图元缓存 1KiB、ringbuffer 各 1KiB），新增常驻缓冲前先核对第 8 章 SRAM 预算并说明余量；
-- 禁止开全屏帧缓冲；屏幕写入走设窗口、分块、逐行流式送像素；
-- 精灵运行态、事件队列等 RAM 临时结构不得写入 Flash；只有带槽头的落盘载荷允许持久化；
+- 禁止开全屏帧缓冲或整精灵/整背景缓冲；屏幕写入走设交集窗口、分块、逐行流式送像素，背景与精灵在裁剪交集内逐像素裁决（背景按描述槽 width/像素格式字节级随机读、colorkey 保留背景、再套 transform），合成行带上界 `COMPOSIT_LINE_BYTES_MAX=LCD_WIDTH*2=284B`，复用 1KiB 图元缓存、不随精灵高度或数量增长；精灵允许负坐标与半出界，渲染前统一求“变换后矩形∩屏幕矩形”，交集为空整精灵跳过、NV3007 写窗口即交集矩形；
+- NV3007 与 W25Q64 共用同一条 SPI，一切访问经统一 `bsp/spi_bus` 占有层、任一时刻仅一个 CS 有效，严禁跨设备保持 CS 或屏/闪事务并行；分块合成按整行带“先批量读 Flash、释放 CS 后再批量写屏”组织，禁止逐像素翻转 CS；切换占有方时由 BSP 重配波特率/CPOL/CPHA，擦除期总线归 Flash、渲染顺延。GRAM 偏移、MADCTL、RGB565 字节序、屏速等定参只以 `LCD_*` 宏存在于 BSP 并由 M0/M1 标定，上层只用逻辑 142×428 与原生 RGB565，不得在上层散落屏厂命令或地址；
+- 精灵运行态、事件队列、数据源反向索引等 RAM 临时结构不得写入 Flash，实时值绝不落 NOR；允许持久化的只有 CFG/SCENE 这类带 magic/version/CRC 槽头的 A/B 载荷，以及精灵定长区里靠对象级 CRC32 自保的描述槽/数据块（定长区不设 A/B 槽头、全 `0xFF` 即空库）；
 - 临界区只包住队列索引级别的最短操作，关中断时长需要可说明、可测量；
 - 帧必须先在线性帧缓冲中拼齐再交付上层，`frame_ctx_t` 禁止指向可能回绕的 ringbuffer 存储；ringbuffer 满时丢新字节并计数，禁止覆盖未读数据；
 - 可靠性分级必须遵守：命令与事务帧可靠投递，DISP 实时帧积压时允许丢旧帧，不得为了 DISP 流量阻塞或重排事务帧。
@@ -52,7 +54,7 @@
 - 错误只能用 `err_code_t` 既有编码表达；需要新错误码时在枚举尾部追加、不复用旧值，并同步 PROJECT.md 错误码表；
 - framer 必须实现为状态机，按 LEN 跳过 payload，禁止用搜索 SOF 的方式定帧；`LEN > FRAME_MAX_PAYLOAD` 一律复位重同步，CRC16 在 M2 必须启用、不得带病联调；
 - DISP 是无状态子矩形命令，固件不得为其建立拼装上下文或分片序号，收到即设窗口写屏；切片像素边界由上位机保证，固件校验坐标范围、矩形尺寸、`data_len` 与 pixfmt 对齐；DISP 受理即回 ACK，刷屏异步，禁止等屏幕写完才应答；
-- RES BEGIN 载荷固定 15B（txn_id/zone/type/target_id/total_len/crc32），zone 与 type 只能取 PROJECT.md 枚举值，INDEX 不可直写、FONT 规范区只读、OTA 只收合法镜像头，非法组合回 `ERR_BAD_ARG`；
+- RES BEGIN 载荷固定 15B（txn_id/zone/type/target_id/total_len/crc32），字节布局不变、zone 与 type 只能取 PROJECT.md 枚举值；zone=POOL(5) 语义即精灵定长区，`target_id`（u32 宽度不变、高 16 位写 0）装载描述槽号或数据起始块号，固件须校验目标为擦除态空槽/空块且容量不越界；INDEX 分区一期保留且不可直写、不再生成索引副本，FONT 规范区只读、OTA 只收合法镜像头，非法组合回 `ERR_BAD_ARG`；
 - 写事务的 DATA 分片必须严格按 offset 无缝衔接，offset 不连续、长度变化或分片数据 CRC 不一致即 NACK，不做宽容容错；重复 `(txn_id, offset, data_len, payload_crc32)` 片只回 ACK 不写 Flash，严禁对同一 NOR 地址二次 page program；frame SEQ 不参与重复片判定；
 - 鉴权白名单之外的一切写命令，在未认证通道上一律回 `ERR_UNAUTH`，冷却期回 `ERR_AUTH_LOCKED`；
 - 所有多字节线路字段按小端编码，CRC 线路用 CRC-16/CCITT-FALSE、落盘用 CRC32，两条轨道不得混用；
@@ -61,8 +63,9 @@
 - 所有同步响应以 2B `ack_payload_t` 头开场：F0 成功且需要数据时在头后紧随响应体，F1 失败一期无体；业务代码仍只返回 `err_code_t`，响应体走各自序列化函数，禁止在 handler 内手拼应答帧；
 - PING 只做链路探测，不返回 tick 或任何内部时基；CAP 属鉴权白名单，`capability_flags` 预留位发 0、接收时掩码忽略未知位，上位机兼容判断按 `product_id → protocol_ver → capability_flags` 顺序；
 - DISP_RECT 与 SCENE 系列严格按 PROJECT.md 3.4.3 序列化与应答：RECT 受理即 ACK、不建任何拼装上下文；SCENE_SWITCH/SCENE_REFRESH 必须等场景分片加载、`scene_load()` 重建完成后才回 F0，场景号非法回 `ERR_BAD_ARG`、有效槽缺失回 `ERR_NOT_FOUND`、槽损坏回 `ERR_FLASH`；
-- 精灵严格按三节点分治、严禁混写：本体 `sprite_def_t` 是 POOL 资源对象（type=SPRITE_DEF）、走 zone=POOL 资源事务，场景关系 `scene_sprite_t`（def 引用/x/y/HIDDEN）走 zone=SCENE 整槽 A/B 事务再 SCENE_REFRESH，运行参数 `sprite_runtime_t` 只驻 SRAM；SET_VALUE/SET_GLYPHS 只改 SRAM 并置脏、任何实时值不得触发 Flash 写，禁止新造单字段在线 Flash 写路径绕过单写事务；Flash 关系表只存稳定 `sprite_def_id`、绝不缓存 GC 会变动的对象地址，地址解析只在 `scene_load()` 进 SRAM 挂载项；
-- GLYPH_SEQ 渲染器只读运行态 `seq[]` 逐格取 glyph sheet、不解释格义；按 `fmt_mode` 严格分流：NUMERIC 精灵只收 6B `set_sprite_value_wire_t`，RAW 精灵只收变长 `set_glyph_seq_wire_t`，命令与模式不匹配回 `ERR_BAD_ARG`；NUMERIC 的 `value` 为 s32 有符号定点、线路层不得因正负或大小 NACK，数字格号即数字值（格 n）、负号格 10、小数点格 11，负数首格负号且数字位 `digits-1`，对 `INT32_MIN` 禁止取负、直接走“过低”，超 `range_min/range_max` 置 over 位用“过低/过高”文案替代；RAW 序列 `seq_len=0` 清空、超过 `max_cells` 或格号越出图集帧数回 `ERR_BAD_ARG`；两类值都只写 SRAM 不写 Flash，HIDDEN 精灵渲染时整体跳过，条件符号（负号/小数点/越界提示）不得做成依赖运行时显隐的独立 IMAGE；
+- 精灵严格按三节点分治、严禁混写：本体 `sprite_def_t`（128B 描述槽，只含像素格式/宽高/`data_block`/`data_len` 与解码几何）走精灵定长区 RES 事务，场景实例 `scene_sprite_t`（`def_slot`/有符号 x/y/HIDDEN/`transform`/28B present）走 zone=SCENE 整槽 A/B 事务再 SCENE_REFRESH，运行参数 `sprite_runtime_t` 只驻 SRAM；播放排版（动画 interval/loop、GLYPH 的 fmt/decimals/range/绑定）归场景 present，数据固有几何（帧数、cell_w/cell_h）归描述槽，显隐归场景而不进 def_flags；SET_VALUE/SET_GLYPHS 只改 SRAM 并置脏、任何实时值不得触发 Flash 写，禁止新造单字段在线 Flash 写路径绕过单写事务；Flash 关系表与描述槽只存稳定 u16 槽号/块号、绝不缓存易变字节地址，地址由 `SPRITE_DEF_ADDR/SPRITE_DATA_ADDR` 移位在 `scene_load()` 算出并进 SRAM 挂载项；
+- GLYPH 渲染器只读运行态字符串式 `seq[0..seq_len-1]`、按 `dst_x=x+i*cell_w` 从左上角单向横排逐格取 glyph sheet，不解释格义、没有 active image、一期单行永不换行且不做左/中/右对齐；按场景 `present.glyph.fmt_mode` 严格分流：NUMERIC 控件只收 6B `set_sprite_value_wire_t`，RAW 控件只收变长 `set_glyph_seq_wire_t`，命令与模式不匹配回 `ERR_BAD_ARG`；NUMERIC 的 `value` 为 s32 有符号定点、线路层不得因正负或大小 NACK，数字格号即数字值（格 n）、负号格 10、小数点格 11，负数首格负号，对 `INT32_MIN` 禁止取负、直接走过低占位，超 `range_min/range_max` 置 over 位用“过低/过高”文案替代；RAW 序列 `seq_len=0` 清空，RAW 超 `max_cells`（≤16）回 `ERR_BAD_ARG`、NUMERIC 数位超容量不砍高位而走 over 占位，格号越出图集 `frame_count` 回 `ERR_BAD_ARG`；两类值都只写 SRAM 不写 Flash，HIDDEN 控件整体跳过，条件符号（负号/小数点/越界提示）不得做成依赖运行时显隐的独立 IMAGE；
+- 数据源绑定走编译期静态注册表 `(src,ch,reader)`，`src=0` 为静态不绑定；reader 统一输出 int32 定点、业务层禁浮点，绑定层只取值和格式化、物理换算归驱动；采集任务投 `SOURCE_READY`，经 SRAM 反向索引（≤64 项）找脏槽→reader 取值→量程钳制/判 over→同一 NUMERIC formatter 生成 seq→置 DIRTY；一期单值绑定，`HH:MM` 用时/分两控件加静态冒号拼；`src/ch` 非法在场景加载即 `ERR_BAD_ARG`，reader 未就绪回 `ERR_NOT_READY` 并显“--”或保上一帧，不写坏值；绑定不产生任何 Flash 写；
 - RES 事务 `txn_id` 由上位机在 BEGIN 指派 1~255、0 无效，后续阶段 id 不符回 `ERR_BAD_ARG`；BEGIN 受理即 F0、预擦除异步推进且 DATA 在擦除中回 `ERR_NOT_READY`；END、CFG_SET、CHANGE_KEY 等提交类命令一律延迟到 CRC 校验与 A/B 翻转完成才回 F0，响应路由只准记录在全局唯一 `g_txn` 内，禁止另建提交上下文，committing 中 CANCEL 回 `ERR_BUSY`；
 - CFG 线路镜像 `cfg_blob_wire_t` 与落盘 `sys_config_payload_t` 必须独立定义、不得 cast 复用；GET 响应密钥段强制抹 0，SET 请求密钥段必须全 0、否则 `ERR_BAD_ARG`，改密唯一入口为 CHANGE_KEY，其 tag 校验失败回 `ERR_CRC_MISMATCH` 且不累加 fail_count、不触发锁定；100B 配置工作副本与 END 的 CRC32 读回复用 4KiB 搬运缓存，禁止新开常驻缓冲；zone=CFG 的 RES 路径一期不启用；
 - 执行器三命令（LED/BACKLIGHT/BUZZER）受理即 F0、动作交 TMR1+DMA/PWM 硬件自跑，handler 严禁阻塞等待；蜂鸣器 `freq=0` 停止，`freq≠0` 时 `duration_ms` 越出 1~2000 或 `duty_pct>100` 回 `ERR_BAD_ARG`，新 PULSE 覆盖旧发声；默认工作点用已定宏 `BUZZER_RESONANT_FREQ_HZ=2700`，不得再随手写频率常量，代料期 duty 不得超过 30，响度/频偏留 M1 复测；
@@ -74,18 +77,18 @@
 
 - 外部 Flash 地址、分区大小、页/扇区/块常量只能引用 `flash_layout.h`，业务代码不写裸地址；
 - 跨 256B 页边界的写入由 flash_w25q 驱动内部分拆，业务层禁止假设逻辑分片与物理页对齐；扇区在 BEGIN 阶段预擦除，擦除轮询期间必须持续喂狗，禁止边收 DATA 边擦除；擦除未完成时 DATA 只回 `ERR_NOT_READY`；
-- POOL 新对象起始地址一律提升到下一个 4KiB 扇区边界，不得把新对象起始于仍可能包含旧资源的扇区中间；END 必须同时验证期望 offset 等于总长度和整体 CRC32；
-- 资源池对象顺序追加、4B 对齐；任何删除只改索引，空间回收由 GC 统一完成，禁止就地改写对象体；GC 遵守 85%/70% 双水位滞回，BEGIN 前、END 出孤儿后与开机挂载时检查，回收后仍不足才回 `ERR_NO_SPACE`；GC 存活根集必须遍历全部活动场景槽关系表的 `sprite_def_id`，并沿 `sprite_def.resource_id` 递归保留其引用的数据对象，严禁回收仍被场景引用的 SPRITE_DEF 或素材；
+- 精灵区一律 128B 定长描述槽/数据块，地址只由基址加“编号 `<<SPRITE_BLOCK_SHIFT(7)`”算出，禁止再维护资源目录、索引二分或任何运行期地址映射表；写描述槽/数据块前必须确认目标为擦除态（全 `0xFF`）空槽/空块且连续占用不越分区边界，更新走“写新空槽/块＋翻转场景引用＋旧槽弃用”，严禁对 NOR 同址二次改写；END 必须同时验证期望 offset 等于总长度和整体 CRC32，CRC 通过才提交；
+- 一期不做实时 GC：新对象追加分配、删除/更新/失败残留只作孤儿登记水位，禁止在线搬运或就地回收单个槽（NOR 擦除粒度 4KiB=32 槽）；描述槽或数据块占用越 `SPRITE_WATER_HIGH_RATIO`（85%）即 F5 告警并拒新 BEGIN，空间不足回 `ERR_NO_SPACE`；回收只走上位机触发的整库重建 repack——存活根集遍历全部活动场景项 `def_slot` 并沿其 `data_block` 递归保留像素，紧凑重排到擦除态新区后原子翻转 SCENE A/B、再整区擦旧区；上位机刷写前须先做容量预算、放不下拒发，固件另保留独立 `ERR_NO_SPACE` 硬校验，不得只信任上位机；
 - 字库规范区只读、永不淘汰；扩展区环形追加、满时按 FIFO 整扇区整理，禁止实现 Flash 内 LRU（二期项）；
 - OTA 必须经 OTA_STATE 状态机做断点续刷与首启 confirm，默认禁止降级；app 镜像超过 OTA 区 256KiB 时停止编码并先改分区，不得裁剪协议栈硬塞；
 - A/B 槽提交遵循“写非活动槽 → CRC 通过 → 翻转 seq/指针”的顺序，掉电恢复只认 magic 与 CRC 双合法且 seq 最大的副本；
-- 压缩一期只用无字典 LZ4，`dict_id` 固定 0；背景一期不压缩，禁止提前实现条带压缩（二期项）；
+- 压缩一期只用无字典 LZ4、不设预置字典与 `dict_id` 字段，压缩对象把条带偏移表（strip table）自带在数据体首部；背景一期不压缩，禁止提前实现背景条带压缩（二期项）；
 - 调色板 index 0 恒透明，出图与渲染逻辑都不得占用 0 号索引。
 
 ## 7. 待实测项纪律
 
 - PROJECT.md 第 11 章 M0 清单中的任何未知项，不得凭经验或资料想象值写死：阈值、地址、耗时、极性等一律先用语义化宏占位并加 `TODO(M0)` 注释，板级验证后回填；
-- 按键电平、32k 校准、TRNG/AES 接口、协议栈 RAM/Flash 占用、看门狗阈值都属于待实测项；`BLE_GATT_MIN_PAYLOAD=20`、GC 85%/70%、nonce TTL 30s 同为宏化初值而非实测值，NV3007 的 16MHz SPI 时钟与 25fps 是实测项，DS1307 已有独立 32.768kHz 晶振且离线精度评估已通过，不再列为 M0 待定精度项；
+- 按键电平、32k 校准、TRNG/AES 接口、协议栈 RAM/Flash 占用、看门狗阈值都属于待实测项；`BLE_GATT_MIN_PAYLOAD=20`、精灵区高水位 `SPRITE_WATER_HIGH_RATIO=85%`、nonce TTL 30s 同为宏化初值而非实测值，NV3007 的 16MHz SPI 时钟与 25fps 是实测项，DS1307 已有独立 32.768kHz 晶振且离线精度评估已通过，不再列为 M0 待定精度项；
 - 硬件引脚、外设地址、电气参数以 `../hardware/datasheets/` 下原理图与数据手册为准，软件不得与原理图矛盾；
 - 实测结论必须同时回填 PROJECT.md 与对应飞书文档，不能只改代码。
 
@@ -100,14 +103,14 @@
 
 ## 9. 测试与验证
 
-- 纯逻辑模块的每个新函数都要在 `tests/` 配 PC 端用例，优先覆盖：framer 组帧与坏帧、CRC、序列化往返、索引二分、A/B 选择、事务状态机、CMAC 向量；
+- 纯逻辑模块的每个新函数都要在 `tests/` 配 PC 端用例，优先覆盖：framer 组帧与坏帧、CRC、序列化往返、128B 定长槽/块移位寻址（含空槽 `0xFFFF` 与越界）、A/B 选择、事务状态机、CMAC 向量；
 - framer 与 ringbuffer 用例必须覆盖环形回绕、payload 内含 SOF、截断帧、超长 LEN 四类输入；transport 通过注册 loopback fake 通道在主机侧验证，不依赖真机；
-- 资源写入用例必须覆盖重复片幂等（不产生二次 page program）、相同 offset 不同数据的拒绝、任意已落地偏移的读回比对、擦除未完成时 DATA 的拒绝、跨 256B 页写入、END 长度/CRC失败孤儿回收；动画用例验证长阻塞后跳帧而非补播；
+- 资源写入用例必须覆盖重复片幂等（不产生二次 page program）、相同 offset 不同数据的拒绝、任意已落地偏移的读回比对、擦除未完成时 DATA 的拒绝、跨 256B 页写入、向非空槽/非空块写入被拒、END 长度/CRC 失败产生孤儿且只登记水位不被在线回收、repack 后存活对象紧凑重排且场景引用全部正确迁移；动画用例验证长阻塞后跳帧而非补播；
 - 鉴权用例必须覆盖 nonce 一次性消费、TTL 过期、断线后旧 challenge 重放被拒、失败锁定与改密包裹解包（明文新钥上路的构造一律拒绝）；OTA 用例覆盖断点续刷与未 confirm 自动重刷；
 - RTC 用例必须覆盖 DS1307 BCD 往返、非法 CH/12小时/BCD值拒绝、闰年和月份边界、DST 状态切换只改变配置与本地壁钟、不自动推算日期；
 - A 批 SYS 接口用例必须覆盖：`cap_resp_wire_t` 序列化往返与 25B 尺寸断言、`product_id` 量产/工程区间的内外判定与 `0x0000` 拒绝、capability 未知位掩码忽略、PING/CAP 在未认证通道可达且 PING 无响应体、AUTH_REQ 响应为 2B 头加 4B nonce；
-- B 批用例必须覆盖：`disp_rect_wire_t` 11B 尺寸断言与四类非法矩形拒绝（屏幕越界、0 宽高、pixfmt 非 1、`data_len` 与 `w*h*2` 或实际载荷不符）；`scene_switch_wire_t` 非法号 `ERR_BAD_ARG` 与不存在场景 `ERR_NOT_FOUND`；GLYPH_SEQ 两模式分流——NUMERIC 精灵收 `set_sprite_value_wire_t` 6B 往返、s32 负数与 `INT32_MIN` 不溢出且不 NACK、收 SET_GLYPHS 回 `ERR_BAD_ARG`，RAW 精灵收 SET_VALUE 回 `ERR_BAD_ARG`、`set_glyph_seq_wire_t` 变长 `2+seq_len`（上限 18B）往返与 `[0,1]` 自定义格、`seq_len=0` 清空、超 `max_cells` 与格号越界拒绝；负号占首格、数字位 `digits-1` 与超量程“过高/过低”over 占位；HIDDEN 精灵跳过渲染；SWITCH/REFRESH 后 SRAM 运行态（含 seq）与挂载表重建且 REFRESH 坏槽回 `ERR_FLASH` 并保留旧场景；三节点静态尺寸断言 `sprite_def_t` 32B、`scene_sprite_t` 12B、`sprite_runtime_t` 32B/个，空关系槽 `sprite_def_id=0xFFFFFFFF` 下 SET_VALUE/SET_GLYPHS 回 `ERR_BAD_ARG`；跨场景复用同一 def id 的挂载解析，以及 GC 不回收被关系表（含 def 内 resource_id 递归）引用对象的根集用例；
-- C 批用例必须覆盖：四个事务 wire 尺寸断言（15/7/5/1B）与 RES DATA 233B 上限；txn_id=0 与后续阶段 id 不符的 `ERR_BAD_ARG`、并发 BEGIN 的 `ERR_BUSY`、擦除中 DATA 的 `ERR_NOT_READY`；END 偏移不等立即 NACK、CRC 失败成孤儿并被 GC 回收、提交成功后延迟 F0 与 A/B 翻转；CFG GET 密钥段为 0 而 key_seq 保留、SET 密钥段非 0 拒绝、CFG_SET/CHANGE_KEY 占用 `g_txn` 时并发 `ERR_BUSY`；CHANGE_KEY 成功后 key_seq 递增且当前通道不掉线、错误 tag 回 `ERR_CRC_MISMATCH` 且 fail_count 不增；
+- B 批用例必须覆盖：`disp_rect_wire_t` 11B 尺寸断言与四类非法矩形拒绝（屏幕越界、0 宽高、pixfmt 非 1、`data_len` 与 `w*h*2` 或实际载荷不符）；`scene_switch_wire_t` 非法号 `ERR_BAD_ARG` 与不存在场景 `ERR_NOT_FOUND`；GLYPH 两模式分流——NUMERIC 控件收 `set_sprite_value_wire_t` 6B 往返、s32 负数与 `INT32_MIN` 不溢出且不 NACK、收 SET_GLYPHS 回 `ERR_BAD_ARG`，RAW 控件收 SET_VALUE 回 `ERR_BAD_ARG`、`set_glyph_seq_wire_t` 变长 `2+seq_len`（上限 18B）往返与 `[0,1]` 自定义格、`seq_len=0` 清空、RAW 超 `max_cells(≤16)` 与格号越出描述槽 `frame_count` 拒绝；NUMERIC 数位超容量不砍高位而走 over 占位、负号占首格与超量程“过高/过低”占位；HIDDEN 控件跳过渲染；SWITCH/REFRESH 后 SRAM 运行态（含 seq）、挂载表与数据源反向索引一并重建，REFRESH 坏槽回 `ERR_FLASH` 并保留旧场景；静态尺寸断言 `sprite_def_t==128`、`scene_desc_t==32`、`scene_sprite_t==40`、`sprite_runtime_t` 32B/个，空关系槽 `def_slot==0xFFFF` 下 SET_VALUE/SET_GLYPHS 回 `ERR_BAD_ARG`；定长寻址断言 `SPRITE_DEF_ADDR/SPRITE_DATA_ADDR` 两跳命中、编号不越 2048/55296，跨场景复用同一 `def_slot` 的挂载解析，以及 repack 根集保留被关系表（含 `data_block` 递归）引用对象的用例；几何裁剪黄金向量：负坐标（如 x=-5 屏 0 列显源第 5 列）、右/下半出界只画交集、完全出界交集为空整精灵跳过且不报错、旋转先变换后求交、写窗口恒等于交集矩形，宽/高为 0 或超 int16 在加载回 `ERR_BAD_ARG`；数据源绑定用例：`SOURCE_READY` 经反向索引命中正确脏槽、reader 定点 int32 经 formatter 成 seq、非法 `src/ch` 加载即 `ERR_BAD_ARG`、reader 未就绪回 `ERR_NOT_READY` 且显“--”/保上一帧；`scene_sprite_t.transform` 位域用例：位图精灵对 FLIP_H/FLIP_V/逆时针 ROT_90/180/270/INVERT 及组合做 blit 黄金向量（源读取顺序、行列反向、RGB565 取反）断言，ROT_90/270 绘制宽高互换且脏矩形按变换后尺寸，INVERT 时 colorkey/index0 透明像素不被取反仍透传，ANIM 逐帧同变换；GLYPH 携带 ROT_90/270 在场景加载回 `ERR_BAD_ARG`、ROT_0/180 与 flip/invert 正常，zoom 位 bit7..5 非 0（非 1×）一期一律 `ERR_BAD_ARG`；静态断言场景槽载荷 3104B（32+2560+512）且 16 场景满载 49664B 不超 SCENE 单槽 65536B；
+- C 批用例必须覆盖：四个事务 wire 尺寸断言（15/7/5/1B）与 RES DATA 233B 上限；txn_id=0 与后续阶段 id 不符的 `ERR_BAD_ARG`、并发 BEGIN 的 `ERR_BUSY`、擦除中 DATA 的 `ERR_NOT_READY`；END 偏移不等立即 NACK、CRC 失败成孤儿（仅登记水位、不在线回收，后续由 repack 清理）、提交成功后延迟 F0 与 A/B 翻转；精灵区 BEGIN 目标空槽/空块校验、连续占用越界与容量不足回 `ERR_NO_SPACE`、越 85% 水位拒新 BEGIN 并 F5 告警；CFG GET 密钥段为 0 而 key_seq 保留、SET 密钥段非 0 拒绝、CFG_SET/CHANGE_KEY 占用 `g_txn` 时并发 `ERR_BUSY`；CHANGE_KEY 成功后 key_seq 递增且当前通道不掉线、错误 tag 回 `ERR_CRC_MISMATCH` 且 fail_count 不增；
 - D 批用例必须覆盖：执行器 wire 尺寸断言（25/1/5B）与 reserved 非 0、蜂鸣器 duration 越界、duty>100、freq=0 停止路径的 `ERR_BAD_ARG`/受理判定；传感器请求体 1B 与响应体尺寸（AHT 9B、VEML 13B、STATUS 6B），GET/STATUS 对 `0xFF` 与未知 id 回 `ERR_BAD_ARG`、REFRESH 对 `0xFF` 放行，EMPTY→GET 回 `ERR_NOT_READY`、测量中 REFRESH 回 `ERR_BUSY`、VALID 后 GET 数据一致且不产生推送；AHT 负温 centi 序列化往返与 VEML 原始计数不被换算；F2/F4/F5 事件体尺寸（1/4/6B）且帧首无 ack 头、F3 不主动产出；按键四事件码与 9.2 状态机迁移一一对应；
 - 板级验证结果沉淀到飞书 09 号调试记录，涉及规格数字变化的同步改 PROJECT.md；
 - 提交前自检：
