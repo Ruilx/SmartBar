@@ -8,7 +8,7 @@
 
 | 器件 | 角色 | 关键事实 |
 | --- | --- | --- |
-| CH582F | 主控 | 青稞 RISC-V，BLE 5.3 + USB，32KiB SRAM，512KiB 片内 Flash，内置 AES-128，内部 DC-DC（VSW 串 10μH） |
+| CH582F | 主控 | 青稞 RISC-V，BLE 5.3 + USB，32KiB SRAM，512KiB 片内 Flash，内置 AES-128，内部 DC-DC（VSW 串 10μH），主频32MHz |
 | NV3007 | 长条 TFT | 产品分辨率 142×428，RGB565；SPI 时钟约 16MHz（待 M1 实测），局部刷新目标 25fps；全屏像素 60776、帧数据 121552B（约 118.7KiB），16MHz 下全屏理论传输约 61ms（≈16fps），故 25fps 仅对局部脏矩形成立，无全屏帧缓冲条件 |
 | W25Q64 | 外部 SPI Flash | 8MiB，页 256B / 扇区 4KiB / 块 64KiB，IO2/IO3 上拉禁用单线模式 |
 | DS1307 | RTC | I2C 地址 0x68，X1/X2 外接独立 32.768kHz 晶振为唯一走时源；离线走时精度已评估可接受，上位机通过 BLE/USB 定时下发当前时区的本地壁钟时间，DS1307 不做 UTC/时区转换，一期不做频率补偿 |
@@ -54,7 +54,7 @@ firmware/
 ├── core/
 │   ├── transport/         # 双通道统一 init/poll/send 接口
 │   ├── protocol/          # framer 定帧校验、cmd_dispatch 分发表
-│   ├── storage/           # 分区、128B 定长槽/块、移位寻址、写事务、repack
+│   ├── storage/           # 分区、128B 定长槽/块、移位寻址、写事务、整库重灌
 │   ├── font/              # UTF-8 解码、二分查表、缺字事件
 │   └── scene/             # 场景精灵引擎、脏标记、动图 tick
 ├── app/
@@ -169,7 +169,7 @@ firmware/
 - 任意 offset 不连续、重传片内容 CRC 不一致或长度变化均回 NACK，不接受宽容容错或对重叠地址进行覆盖编程；
 - DATA 分片长度不得为 0；`offset + data_len` 不得超过 BEGIN 的 u32 总长度，最后完成片使期望偏移等于总长度后才允许 END；
 - flash_w25q 驱动内部负责把一次逻辑写入拆成多个 256B page program，业务层不感知页边界；单个逻辑帧的 RES DATA 受 240B Payload 限制，完整资源可以跨任意多帧，但不能假定一个逻辑帧等于 256B 或 W25Q64 页；
-- END 校验失败的已写块成为不被任何槽引用的孤儿，重试累积的孤儿只登记水位、不在线回收，逼近 `ERR_NO_SPACE` 时由上位机触发整库重建 repack（见 5.7）；
+- END 校验失败的已写块成为不被任何槽引用的孤儿，重试累积的孤儿只登记水位、不在线回收，逼近 `ERR_NO_SPACE` 时由上位机触发整库重灌（见 5.7）；
 - 一帧数据不允许横跨业务边界；超出逻辑帧剩余容量的矩形或资源数据由上位机继续切成下一帧；
 - ACK/NACK 的 `echo_seq` 为所执行逻辑帧的帧 SEQ，不是底层 BLE Notification 的分片序号。
 
@@ -342,7 +342,7 @@ typedef struct __attribute__((packed)) {
 命令语义与校验：
 
 - DISP_RECT 的无状态直推、坐标/尺寸/像素约束与 228B、114 像素上限全部沿用 3.2.1；坐标越界、`width/height=0`、`pixfmt≠1`、`data_len` 与 `width*height*2` 或头后实际载荷不符、超出 228B 一律回 `ERR_BAD_ARG`；受理即回 F0，刷屏异步，积压按可靠性分级丢旧帧；
-- SCENE_SWITCH 载荷恰为 1B：`scene_id=0` 或大于 `MAX_SCENES` 回 `ERR_BAD_ARG`，索引中不存在该场景有效槽回 `ERR_NOT_FOUND`；固件在主循环分片读槽、重建 SRAM 精灵运行态与 palette（读 Flash 不忙等），**加载完成后才回 F0**，上位机以该 F0 作为可开始推实时值的时点；
+- SCENE_SWITCH 载荷恰为 1B：`scene_id=0` 或大于 `MAX_SCENES` 回 `ERR_BAD_ARG`；固件先用 `SCENE_RECORD_ADDR()` 定位记录，`rec_magic` 为擦除态 `0xFFFF`（场景从未下发）回 `ERR_NOT_FOUND`；随后在主循环按 `scene_load()` 分片状态机读槽、重建 SRAM 挂载表/运行态与 palette（读 Flash 不忙等、期间维持旧画面），记录级或槽级 CRC 失败、或超过 `SCENE_LOAD_TIMEOUT_MS` 回 `ERR_FLASH` 并保持旧场景不动，**加载成功到 DONE 后才回 F0**，上位机以该 F0 作为可开始推实时值的时点（状态机见 6.2）；
 - SET_VALUE 载荷恰为 6B：`sprite_id≥MAX_SPRITES` 或该关系槽位为空（`def_slot=SCENE_SPRITE_SLOT_EMPTY`）回 `ERR_BAD_ARG`；固件经槽位取场景实例 `scene_sprite_t`，其 `present.glyph.fmt_mode≠GLYPH_FMT_NUMERIC` 回 `ERR_BAD_ARG`（RAW 控件不收 s32）；`value` 全 int32 范围在线路层合法，不因正负或数值大小 NACK；只写入对应 `sprite_runtime_t.numeric_value` 并由数字 formatter 生成 `seq[]` 后置脏，属命令类可靠投递，不产生任何 Flash 写；
 - SET_GLYPHS 为变长载荷、实际长度须恰为 `2+seq_len`：槽位越界/空槽、控件 `present.glyph.fmt_mode≠GLYPH_FMT_RAW`、`seq_len>GLYPH_SEQ_MAX_CELLS` 或超过该控件 `present.max_cells`、任一格号超出所绑 glyph sheet 描述槽的 `frame_count`，均回 `ERR_BAD_ARG`；`seq_len=0` 合法、表示清空序列（该控件框内不 blit 任何格）；通过后整体覆盖运行态 `seq[0..seq_len-1]` 并置脏，同样只驻 SRAM、不写 Flash；NUMERIC 控件收此命令回 `ERR_BAD_ARG`；
 - SCENE_REFRESH 空载荷：丢弃当前 SRAM 运行态（全部实时值、脏标记与合成中间态），从最新活动场景槽重读精灵表与 palette 重建，与 SWITCH 共用内部同一个 `scene_load()`，区别仅在于不换 scene_id；活动槽 magic/CRC 损坏回 `ERR_FLASH` 并保持旧场景不动；
@@ -425,7 +425,7 @@ typedef struct __attribute__((packed)) {
 - `txn_id` 由上位机在 BEGIN 指派（1~255，0 无效），固件登记进 `g_txn`，后续 DATA/END/CANCEL 必须携带同一值，不匹配回 `ERR_BAD_ARG`；全局单事务，第二个并发 BEGIN 直接回 `ERR_BUSY`；
 - BEGIN 参数、空间、单事务校验通过即回 F0，预擦除随后在主循环状态机推进，期间 DATA 回 `ERR_NOT_READY`，擦除失败置事务为 failed、后续片回 `ERR_FLASH`，僵死事务由 `TXN_TIMEOUT_MS` 回收；
 - END 先廉价校验期望偏移等于 total_len（不符立即 NACK），通过后进入 committing，CRC32 读回校验与索引/A/B 翻转完成后才回 F0，失败回 `ERR_CRC_MISMATCH` 或 `ERR_FLASH`；延迟应答路由（通道标识 + echo_seq，约 2B）记录在 `g_txn` 内，不新增上下文；committing 期间 CANCEL 回 `ERR_BUSY`；
-- CANCEL 仅在擦除/数据阶段可中止，立即回 F0，已写暂存块成为孤儿、留待 repack 回收（见 5.7）；无事务或 txn_id 不符回 `ERR_BAD_ARG`；
+- CANCEL 仅在擦除/数据阶段可中止，立即回 F0，已写暂存块成为孤儿、留待上位机整库重灌回收（见 5.7）；无事务或 txn_id 不符回 `ERR_BAD_ARG`；
 - CFG 三个子码均要求通道已认证，未认证回 `ERR_UNAUTH`；GET 响应把 16B 密钥段强制填 0（`key_seq` 正常回传）；SET 请求密钥段必须全 0（“不改密钥”哨兵），固件保留活动槽现有密钥与 key_seq，出现非 0 回 `ERR_BAD_ARG`，改密唯一入口是 CHANGE_KEY；
 - CFG_SET 与 CHANGE_KEY 落地复用全局唯一 `g_txn` 完成非活动槽擦除、CRC 与 A/B 翻转，与 RES 天然互斥、并发回 `ERR_BUSY`，应答同样延迟到提交完成；CHANGE_KEY 的 tag 校验失败回 `ERR_CRC_MISMATCH`，属已认证通道上的完整性错误，不累加鉴权 fail_count、不触发锁定；成功后 key_seq 递增、当前通道保持认证，其他通道旧钥在下次握手失效；
 - 写路径收口：100B 配置单帧即可承载，一期 CFG 写入统一走 CFG_SET；3.2.1 中 zone=CFG(1) 枚举保留编号但一期不启用 RES 路径，避免两条 CFG 写通道并存。
@@ -593,6 +593,8 @@ typedef struct __attribute__((packed)) {
 
 槽头 `slot_header_t` 为 20B：`magic / version / header_size / seq / payload_len / crc32`。魔印：SBC1=配置、SBS1=场景；`SBI1`（原索引槽）随定长槽方案停用，INDEX 分区一期不挂载；精灵描述槽区与数据区是定长数组、不带 A/B 槽头，其内容完整性由 RES 事务的对象级 CRC32 保证（见 5.4、5.5）。挂载只认 magic 正确且 CRC32 通过的副本，再选 `seq` 最大者；两份都坏时配置走出厂默认、精灵区按空库处理（NOR 擦除态全 `0xFF` 即空）。
 
+SCENE 槽在 20B 槽头后是 **16 条等长场景记录**（每条 `SCENE_RECORD_SIZE=3104B`），第 `scene_id` 条首地址由 `SCENE_RECORD_ADDR(槽基址, scene_id)` 一次移位算出、槽内 O(1) 定位，供 SWITCH 分片加载直接寻址，不做搜索。这里存在**两级校验、职责不同**：槽头 `crc32` 覆盖整槽、配合 `seq` 决定 A/B 挂载哪一槽；每条记录头 `scene_desc_t.rec_magic/rec_crc32` 只覆盖本条 3104B，用来判定该场景“存不存在、完不完整”——`rec_magic` 为擦除态 `0xFFFF` 即该场景从未下发，SWITCH 它回 `ERR_NOT_FOUND`；魔印正确但记录 CRC 失败回 `ERR_FLASH`。受 NOR 4KiB 扇区擦除限制，记录之间共享扇区、无法只擦一条，故**写入仍按整槽 A/B 全量提交（见 5.5、6.1），记录级魔印/CRC 只用于定位与有效性判定，不支持单场景独立擦写**。
+
 线路用 CRC16 求快，落盘统一 CRC32 防长期存放碰撞；CRC 只在挂载与 END 校验时计算，不在刷屏热路径。
 
 ### 5.4 精灵定长槽、数据块与 O(1) 寻址
@@ -615,28 +617,41 @@ typedef struct __attribute__((packed)) {
 #define SPRITE_SLOT_EMPTY           0xFFFFu     /* 空描述槽/空引用统一编号（u16 全 1） */
 #define SPRITE_DATA_LEN_UNIT        2u          /* data_len 以 2B 为单位，载荷按偶数字节对齐 */
 
+/* data_len 字段存的是“2B 单位数”，必须先还原字节再按 128B 取整块，禁止直接拿字段值除以 128 */
+#define SPRITE_DATA_BYTES(dlen)     ((uint32_t)(dlen) * SPRITE_DATA_LEN_UNIT)
+#define SPRITE_DATA_BLOCKS(dlen)    ((SPRITE_DATA_BYTES(dlen) + (SPRITE_BLOCK_SIZE - 1u)) >> SPRITE_BLOCK_SHIFT) /* = ceil(bytes/128) = ceil(dlen/64) */
+
 /* 两区域各自相对基址寻址，字段名强制区分、禁止都叫 offset */
 #define SPRITE_DEF_ADDR(slot)       (SPRITE_DEF_BASE  + ((uint32_t)(slot)       << SPRITE_BLOCK_SHIFT))
 #define SPRITE_DATA_ADDR(block)     (SPRITE_DATA_BASE + ((uint32_t)(block)      << SPRITE_BLOCK_SHIFT))
 ```
 
 - **两类区域、两个字段**：描述槽区每个精灵占一个 128B 定长槽（与像素大小无关，再大的精灵也只占 1 槽），场景项以 `def_slot`（u16）经 `SPRITE_DEF_ADDR()` 定位描述槽；描述槽内以 `data_block`（u16）经 `SPRITE_DATA_ADDR()` 定位其像素/动画/glyph sheet 数据首块。引用链为“场景项 `def_slot` → 描述槽 → `data_block` → 像素”，全程无搜索、无目录二分。
-- **128B 是分配/编号单位，不是读取单位**：对象按 128B 向上取整块分配，不足补全，padding 保持 NOR 擦除态 `0xFF`、不额外编程；`data_len` 只记有效字节（不含 padding，单位 2B），占用块数 `ceil(data_len/128)` 由分配器计算。W25Q64 支持任意字节随机读，运行时按字节地址取 1~N 字节、不强制整块入 RAM；但物理读取按整行 burst 进 284B 行带，禁止逐像素翻转 CS（见 6.2、6.6）。
+- **128B 是分配/编号单位，不是读取单位**：对象按 128B 向上取整块分配，不足补全，padding 保持 NOR 擦除态 `0xFF`、不额外编程；`data_len` 只记有效字节、**不含 padding，字段单位是 2B（存的是“半字数”而非字节数）**。换算必须先还原字节再取块：有效字节 `bytes = data_len × SPRITE_DATA_LEN_UNIT`，占用块数 `blocks = ceil(bytes/128) = ceil(data_len/64)`，统一由宏 `SPRITE_DATA_BYTES()` / `SPRITE_DATA_BLOCKS()` 计算，**严禁写成 `ceil(data_len/128)`（那会少算一半、把全屏错算成约 475 块）**。W25Q64 支持任意字节随机读，运行时按字节地址取 1~N 字节、不强制整块入 RAM；但物理读取按整行 burst 进 284B 行带，禁止逐像素翻转 CS（见 6.2、6.6）。
 - **u16 编号容量核对**：描述槽仅 2048 个、数据区 55296 块，均小于 u16 上限 65535，编号绝不溢出；数据区距编号上限尚余 10240 个号，但那是**编号字段余量、不是物理空余**（数据区后即芯片边界），容量预算一律按 55296 块（约 6.75MiB）计算。`data_len` u16（单位 2B）单对象上限 131070B，全屏 RGB565（142×428×2=121552B，950 块）可完整容纳；IDX4 等奇数字节体按偶数字节 padding。
 - **空槽与空引用**：擦除态全 `0xFF` 即空库；描述槽 `type=0`（NULL）显式标记空槽、场景引用空槽编号 `0xFFFF`，加载与渲染时空槽直接跳过。
 - **像素形态自描述归描述槽**：像素格式用独立 `pixfmt` 字段（`PIXFMT_RGB565=1 / IDX8=2 / IDX4=3`，0 保留），调色板用独立 `palette_id`（0=无/通用、1~15 选场景 palette），二者不再挤进同一 4bit；压缩与透明在 `def_flags`：`SPRITE_FLAG_LZ4=1<<4`、`SPRITE_FLAG_TRANSPARENT=1<<5`，透明色为 IDX 模式 index0 与 RGB565 的 `0x0020`（绿色最低位）colorkey。LZ4 对象须在数据体首部带条带偏移表，压缩后随机定位退化为“先查条带、再解压该条带”，不保证整帧 O(1)；背景一期不压缩。
-- **容量预算双保险**：描述槽 2× 冗余（2048 vs 满配实例 1024）用于吸收增量刷写产生的空槽碎片、撑到下一次整库重建；像素块总和与槽位占用由上位机在刷写前求和预算，放不下直接拒绝下发。固件不盲信上位机，BEGIN 时独立硬校验，越界即回 `ERR_NO_SPACE`，绝不越界写 Flash。回收策略见 5.7。
+- **容量预算双保险**：描述槽 2× 冗余（2048 vs 满配实例 1024）用于吸收增量刷写产生的空槽碎片、撑到下一次上位机整库重灌；像素块总和与槽位占用由上位机在刷写前求和预算，放不下直接拒绝下发。固件不盲信上位机，BEGIN 时独立硬校验，越界即回 `ERR_NO_SPACE`，绝不越界写 Flash。回收策略见 5.7。
 
 ### 5.5 三阶段写事务
 
 全局唯一上下文 `txn_ctx_t`（约 36B，含 END/CFG 提交的延迟应答路由约 2B：通道标识与 echo_seq），只记账不缓存包体，DATA 分片流式直落 Flash：
 
-1. BEGIN：建立上下文（事务 ID、分区、总长度、滚动 CRC、暂存地址、最后片 offset/len/CRC），分配 txn_id，并进入“擦除中”状态；CFG/SCENE 只擦除对应的非活动槽；精灵定长区由上位机在 BEGIN 指定目标描述槽号或数据起始块号，固件校验目标为擦除态空槽/空块、本次连续占用不越分区边界且通过容量硬校验后，擦除其将要占用的扇区（整库重建时按区预擦，见 5.7）；
+1. BEGIN：建立上下文（事务 ID、分区、总长度、滚动 CRC、暂存地址、最后片 offset/len/CRC），分配 txn_id，并进入“擦除中”状态；CFG/SCENE 只擦除对应的非活动槽；精灵定长区由上位机在 BEGIN 指定目标描述槽号或数据起始块号，固件校验目标为擦除态空槽/空块、本次连续占用不越分区边界且通过容量硬校验后，擦除其将要占用的扇区（上位机整库重灌时按区预擦，见 5.7）；
 2. DATA：擦除完成前回 `ERR_NOT_READY` 或不接受；擦除完成后按 offset 分片写入，逐片 ACK；offset 不等于期望值、长度或数据 CRC 不一致时即 NACK；完全相同的最后片命中幂等去重，只回 ACK 不重复编程；
-3. END：先要求期望偏移等于总长度，再校验整体 CRC32；通过后才提交——CFG/SCENE 走 A/B 原子翻转，精灵区在 CRC 通过后写入描述槽正文并由场景项的 `def_slot` 指向（场景 A/B 翻转是其对外生效点）；CRC 或长度失败则回 `ERR_CRC_MISMATCH` 或 `ERR_BAD_ARG`，已写块成为不被任何槽引用的孤儿，留待整库重建回收；
+3. END：先要求期望偏移等于总长度，再校验整体 CRC32；通过后才提交——CFG/SCENE 走 A/B 原子翻转，精灵区在 CRC 通过后写入描述槽正文并由场景项的 `def_slot` 指向（场景 A/B 翻转是其对外生效点）；CRC 或长度失败则回 `ERR_CRC_MISMATCH` 或 `ERR_BAD_ARG`，已写块成为不被任何槽引用的孤儿，留待上位机整库重灌回收；
 4. CANCEL 可主动放弃；主循环按 `last_tick` 回收超过 10s（`TXN_TIMEOUT_MS`）的僵死事务。
 
 精灵定长区只允许写入擦除态（全 `0xFF`）的空槽/空块，更新一个精灵＝“写新空槽/新数据块 + 翻转场景引用 + 旧槽弃用”，不做 NOR 不支持的原地改写；配置类写 A/B 非活动槽。任意时刻断电，未提交事务都没有场景引用，开机仍是旧场景、旧素材。扇区擦除典型 45ms、最坏约 400ms，必须以“启动→轮询就绪”状态机执行并在等待期间持续喂狗，看门狗超时阈值须大于最坏擦除时长；擦除轮询每轮主循环只查一次 WIP 随即返回，保证 `TMOS_SystemProcess()` 每轮都能执行，严禁忙等占用 400ms 而饿死 BLE 连接事件（页编程约 0.7ms 可同步等待）；重复 DATA 片去重后只回 ACK 不落地，严禁对同一 NOR 地址重复 page program；每个地址只允许在 BEGIN 后预擦除的扇区中写入一次，任何重试都先命中幂等去重，再决定是否写入。
+
+**更新一个被场景引用的精灵时，跨事务的固定时序（旧场景在任一步失败都保持可用）：**
+
+1. 先开精灵区 RES 事务写**新数据块**（目标必须是空块），END  CRC 通过后该数据块成为无引用孤儿；
+2. 再开精灵区 RES 事务写**新描述槽**（空槽，其内 `data_block` 指向步骤 1 的新块），END 通过后新描述槽仍是无场景引用的孤儿；
+3. 最后开 zone=SCENE 事务，把改了 `def_slot` 指向的关系表连同其余 15 个场景整槽写**非活动 SCENE 槽**，槽头 `seq+1`，END 整槽 CRC 通过后 A/B 翻转——**这一步是唯一对外生效点**，随后 SCENE_REFRESH 挂载；
+4. 步骤 1/2 任一失败或 CANCEL/超时：不会产生步骤 3 的 SCENE 翻转，活动槽内旧关系项仍指向旧描述槽/旧数据块，旧场景完整可渲染，残留的新槽/新块仅成为孤儿、登记水位、留待上位机整库重灌回收；步骤 3 失败同理，活动槽一个字节未改。
+
+整条链路始终是“先备新、后翻转、不碰旧”，固件不需要回滚动作，靠 A/B 与空槽追加天然保证旧版本可用；严禁先擦/先改旧描述槽再补新数据这种会让旧场景悬空的顺序。
 
 ### 5.6 压缩与字库
 
@@ -647,14 +662,20 @@ typedef struct __attribute__((packed)) {
 - 扩展区一期采用环形追加 + 整扇区整理：补字顺序追加并登记扩展字索引，区满时按写入世代（FIFO）丢弃最旧字位、擦扇区重写，腾不出空间回 `ERR_NO_SPACE` 并告警；不维护 Flash 内 LRU 访问时间，LRU 淘汰留二期；
 - 容量红线：16px 1bpp 单字模 32B，8105 字需 259360B，而规范区仅 262144B、只剩 2784B，尚未计入区头与索引；M5 前必须用真实字库文件核算，放不下时调整字号/压缩或重新分区，不得默认 256KiB 必然容纳。
 
-### 5.7 空间水位、孤儿与整库重建（repack）
+### 5.7 空间水位、孤儿与整库重灌（固件不搬运）
 
-定长槽/块方案下编号在一次生命周期内稳定、不做在线搬运，因此**一期不实现实时 GC**，空间管理由“追加分配 + 孤儿累积 + 水位告警 + 上位机触发整库重建”承担：
+定长槽/块编号在一次生命周期内稳定。**一期固件不实现任何 NOR 内搬运、紧凑重排或实时 GC**——无运行时 repack 状态机、不预留片内暂存区、不新增搬运命令；Flash 空间完整性与回收职责划归上位机，固件只承担“记账、告警、硬校验、拒写”四件事，空间管理由“追加分配 + 孤儿累积 + 水位告警/拒写 + 上位机整库重灌”承担：
 
 - 追加分配：新精灵写空描述槽、像素写连续空块，更新走“写新弃旧”，被弃用的槽/块、END 校验失败与 CANCEL/超时残留统称孤儿，仅登记水位、不即时回收；NOR 扇区擦除粒度为 4KiB（32 个描述槽），无法只回收单个槽，故不做细粒度在线回收；
 - 水位宏化：`SPRITE_WATER_HIGH_RATIO` 初值 85%，描述槽占用率或数据块占用率越线即通过 F5 上报告警（`ALARM_STORAGE_FULL`），并拒绝新的 BEGIN；FONT_EXT 与精灵区水位独立统计、互不挪用；
-- 整库重建（repack）：素材本就由上位机全量持有，当孤儿导致空间不足时，由上位机规划存活集（根集＝全部活动场景项的 `def_slot`，递归保留其 `data_block` 指向的数据块），把存活对象紧凑重排到擦除态新区、再原子翻转 SCENE A/B 引用，旧区整区擦除。重建是粗粒度、低频操作，期间业务走单写事务互斥；
-- 冗余系数依据：描述槽 `64×16×2=2048` 对应“允许增量刷写、若干轮后强制 repack”的前提；若上位机每次都整区擦除全量重灌，运行期不留孤儿，实际 1.0~1.1× 即够，2× 是吸收增量碎片的保守值；
+- 回收唯一手段＝**上位机整库重灌（full reflash）**：素材本就由上位机全量持有，固件不做存活集就地搬运，标准序列如下，全程走全局单写事务互斥：
+  1. 上位机经 CFG_SET 置维护标志 `CFG_MAINTENANCE`（落 CFG A/B，见 6.4），设备进入维护态、显示不依赖精灵区的内置维护画面，维护态下拒绝普通场景/精灵写事务；
+  2. 上位机规划存活集时必须覆盖 `MAX_SCENES`(16) 内**全部有效场景、而非仅当前显示场景**：枚举每条 `rec_magic` 有效的场景记录，沿其全部关系项 `def_slot` 递归保留 `data_block` 指向的数据块并去重，得到完整存活集；
+  3. 整区擦除描述槽区与数据区后，用既有 RES 事务全量重写精灵描述槽/数据块，再把 16 条场景记录整槽写 SCENE 非活动槽（槽头 `seq+1`，各记录 `rec_magic/rec_crc32` 与槽头整槽 CRC 齐全）；
+  4. SCENE A/B 翻转＋SCENE_REFRESH 挂载新库，自检通过后上位机清 `CFG_MAINTENANCE`，设备回到正常运行；
+- 断电与失败语义：维护标志持久在 CFG 区，重灌途中掉电/断线，重启后若读到维护标志且发现场景引用与描述槽/数据块 CRC 不一致，即停留在维护模式等待上位机重新整灌，**绝不挂载引用悬空的半成品场景**；正常运行期该标志恒为清零，普通掉电不进维护模式；
+- 不新增协议命令：进入/退出维护复用 CFG_SET 的维护标志位，擦除与写入全部复用既有 RES BEGIN/DATA/END 与 SCENE A/B 路径，单写事务互斥与喂狗约束不变；
+- 冗余系数依据：描述槽 `64×16×2=2048` 用于吸收两次整灌之间的增量刷写碎片；若上位机每次都整区擦除全量重灌，运行期不留孤儿，实际 1.0~1.1× 即够，2× 是吸收增量碎片的保守值；
 - 放不下本次对象即回 `ERR_NO_SPACE`；水位百分比为编码初值，M4 压测后按实测回填。
 
 ### 5.8 OTA 镜像与回滚
@@ -673,11 +694,12 @@ typedef struct __attribute__((packed)) {
 - 精灵按三节点组织，原则是“**无场景的精灵只是一堆数据，挂到场景才知道摆在哪、怎么动，进了内存才知道现在显示什么**”：本体定义 `sprite_def_t` 存精灵描述槽区（128B 定长槽，纯数据＋解码几何，不含播放/排版策略）、跨场景复用；场景实例 `scene_sprite_t` 存场景槽（摆放＋变换＋静态呈现/播放参数＋数据源绑定）；运行参数 `sprite_runtime_t` 驻 SRAM（见 6.2）；
 - 场景槽载荷约 3.0KiB：场景描述 `scene_desc_t` 32B + 关系表（`scene_sprite_t` 40B×64=2560B）+ palette 512B（IDX8 满载 256 色×RGB565 两字节）=3104B；16 个场景全部满载约 48.5KiB（49664B），SCENE 单槽 64KiB（65536B）仍余约 15.5KiB。精灵定义不占场景槽、占独立描述槽区，改本体走精灵区 RES 事务、改摆放/呈现走 zone=SCENE 整槽事务；
 - 场景槽在物理上是一段连续载荷，内部顺序为描述段、关系表段、palette 段。关系图里把“场景精灵配置”单画成一个框仅为版式所限（一个场景最多 64 个精灵、原框画不下），数据结构上它就是场景 struct 内嵌的定长成员数组 `scene_sprite_t sprites[64]`，**不是独立分区、也不是独立索引对象**；随场景槽连续落盘使 zone=SCENE 一次 A/B 事务即可原子提交全部三段，`scene_load()` 顺序读入。palette 每场景固定 512B（128 色只用前 256B），切换场景时载入 SRAM 常驻、至多 512B；
+- **槽内 16 条记录定长、寻址公式化**：每条记录 3104B 首尾相接，第 `scene_id` 条用 `SCENE_RECORD_ADDR(活动槽基址, scene_id)` 直接定位，SWITCH 分片加载按该地址分段读、不必扫描全槽；记录头 `rec_magic/rec_crc32` 是单场景存在性与完整性判据（空场景 `0xFFFF`→`ERR_NOT_FOUND`、记录坏→`ERR_FLASH`）。**写入只走整槽 A/B**：上位机改任意一个场景，都把 16 条记录（改好的一条＋其余原样 15 条）拼成完整载荷写非活动槽、槽头 `seq+1` 带整槽 CRC，翻转后生效，旧槽留作回滚；NOR 只能按 4KiB 扇区擦除且 bit 仅能 1→0，不提供单场景就地擦写，写到一半掉线/掉电时非活动槽 CRC 不完整不会被挂载，活动槽始终完好；
 - IDX8/IDX4 调色板 index 0 恒为透明（`PALETTE_TRANSPARENT_INDEX`），美术出图保留 0 号。
 
 精灵类型：NULL=0（空槽）、TEXT=1、IMAGE=2、ANIM=3、GLYPH=4（即原 GLYPH_SEQ 通用字模序列容器）。节点① `sprite_def_t` 描述“精灵的数据是什么”——类型、像素格式/palette、显示宽高、数据块号与数据固有解码几何（动画单位图尺寸/帧数、glyph 格几何），128B 定长、packed、显式序列化，不含坐标、可见性与播放排版；节点② `scene_sprite_t` 描述“该精灵在本场景摆在哪、显不显、怎么变换、怎么动、绑哪个数据”，40B 定长，以 u16 `def_slot` 引用描述槽（`def_slot=0xFFFF` 表示空关系槽），`transform` 是 u8 可组合位域，承载旋转/镜像/反色（缩放保留位、一期不启用）。字段调整必须同步第 7 章与容量核算，不得在线路侧私加字段。
 
-两类标识务必区分，命名不可混用：线路命令里的 `sprite_id` 是**当前场景关系槽位下标**，范围 0~`MAX_SPRITES-1`（=63），随场景而变、不是全局身份；关系表内的 `def_slot` 是精灵描述槽区的**定长槽号**（u16），同一个槽号可被不同场景的多个关系项引用（多对一复用）；描述槽内的 `data_block` 则是像素数据区的起始块号。槽号/块号在一次整库生命周期内稳定，仅 repack 重排时随场景引用一起更新。
+两类标识务必区分，命名不可混用：线路命令里的 `sprite_id` 是**当前场景关系槽位下标**，范围 0~`MAX_SPRITES-1`（=63），随场景而变、不是全局身份；关系表内的 `def_slot` 是精灵描述槽区的**定长槽号**（u16），同一个槽号可被不同场景的多个关系项引用（多对一复用）；描述槽内的 `data_block` 则是像素数据区的起始块号。槽号/块号在一次整库生命周期内稳定，仅在上位机整库重灌重新规划时随场景引用一起更新。
 
 ```c
 /* scene_structs.h —— 精灵三节点：本体定义(描述槽区,128B) / 场景实例(场景槽,40B)，均 packed、小端、显式序列化 */
@@ -739,6 +761,14 @@ typedef struct __attribute__((packed)) {
     } params;
 } sprite_def_t;                     /* sizeof 必须 == SPRITE_BLOCK_SIZE(128)，加静态断言 */
 
+/* —— SCENE 槽内定长记录布局：16 个场景等长排列，固件按公式 O(1) 定位、不搜索 —— */
+#define SCENE_SLOT_HEADER_SIZE    20u     /* 槽头 slot_header_t 定长（magic SBS1/seq/整槽 CRC32） */
+#define SCENE_RECORD_SIZE         3104u   /* 场景头 32 + 关系表 2560 + palette 512 */
+#define SCENE_REC_MAGIC           0x5352u /* 'SR' 场景记录魔印；从未下发的空记录为擦除态 0xFFFF */
+/* 槽内第 scene_id 条记录（scene_id 取 1..MAX_SCENES）首地址 = 槽基址 + 槽头 + (id-1)*3104 */
+#define SCENE_RECORD_ADDR(slot_base, scene_id) \
+    ((slot_base) + SCENE_SLOT_HEADER_SIZE + (uint32_t)((scene_id) - 1u) * SCENE_RECORD_SIZE)
+
 /* —— 场景头 scene_desc_t：32B，随场景槽连续落盘 —— */
 #define SCENE_FLAG_PORTRAIT     (1u << 0)  /* 1=竖屏 142×428；0=横屏 428×142（默认） */
 #define SCENE_FLAG_ROTATE_180   (1u << 1)
@@ -746,8 +776,10 @@ typedef struct __attribute__((packed)) {
     uint8_t  scene_flags;           /* 0：方向/整屏 180 */
     uint8_t  palette_id;            /* 1：本场景调色板（0=通用） */
     uint16_t background_def_slot;   /* 2：背景精灵描述槽号，空=0xFFFF（背景=特殊 IMAGE 精灵） */
-    uint8_t  reserved[28];          /* 4~31 */
-} scene_desc_t;                    /* 32B */
+    uint16_t rec_magic;             /* 4~5：SCENE_REC_MAGIC；擦除态 0xFFFF 表空场景，SWITCH 据此回 ERR_NOT_FOUND */
+    uint32_t rec_crc32;             /* 6~9：本条 3104B 记录的 CRC32，记录级完整性，独立于槽头整槽 CRC */
+    uint8_t  reserved[22];          /* 10~31 */
+} scene_desc_t;                    /* 仍 32B，加静态断言 */
 
 /* —— 节点② scene_sprite_t：场景实例定长 40B，摆放＋变换＋呈现/播放/绑定 —— */
 #define SCENE_SPRITE_SLOT_EMPTY   0xFFFFu    /* def_slot 空关系槽（全 1） */
@@ -807,11 +839,30 @@ typedef struct __attribute__((packed)) {
 
 精灵数据按三节点组织、分驻两种介质，严格不得混写：
 
-- 节点①精灵本体 `sprite_def_t`（精灵描述槽区，Flash，128B 定长槽）：描述“精灵的数据是什么”——类型、`pixfmt/palette_id`、显示宽高、`data_block/data_len` 与数据固有解码几何（TEXT 字库索引、ANIM 帧数/单位图尺寸、GLYPH 图集帧数/格几何）；上电即固定，仅经精灵区 RES 事务或 repack/刷写更新，可被任意场景按 `def_slot` 引用、天然跨场景复用；
+- 节点①精灵本体 `sprite_def_t`（精灵描述槽区，Flash，128B 定长槽）：描述“精灵的数据是什么”——类型、`pixfmt/palette_id`、显示宽高、`data_block/data_len` 与数据固有解码几何（TEXT 字库索引、ANIM 帧数/单位图尺寸、GLYPH 图集帧数/格几何）；上电即固定，仅经精灵区 RES 事务或上位机整库重灌更新，可被任意场景按 `def_slot` 引用、天然跨场景复用；
 - 节点②场景实例 `scene_sprite_t`（场景槽，Flash，40B）：描述“在本场景摆在哪、显不显、怎么变换、怎么动、绑哪个数据”——`def_slot` 引用、有符号 `x/y`、HIDDEN、`transform`，以及 `present` 内的播放（动画 interval/loop）、TEXT 颜色与默认串、GLYPH 的 `src/ch/fmt_mode/decimals/max_cells/range`；只有重设场景（zone=SCENE 整槽 A/B 事务＋SCENE_REFRESH）才改，掉电保留；
 - 节点③运行参数 `sprite_runtime_t`（SRAM）：描述“现在显示什么值”——格号序列/当前帧/越界与 dirty 等；随上位机命令或本地数据源事件频繁变化，上电或场景重建后清空、等待重推，任何情况下不写 Flash（周期性写 NOR 会快速消耗擦写寿命，且实时值无持久化意义）。present 默认值不整块拷入 RAM，需要时按需读 Flash，SRAM 只存动态值。
 
 渲染解析链：线路 `sprite_id`（0~`MAX_SPRITES-1`）是当前场景的**关系槽位下标**，先索引 SRAM 挂载项拿到 `x/y`、HIDDEN 与解析好的描述槽地址，HIDDEN 直接跳过；再按描述槽地址读 `sprite_def_t` 判定类型/格式并取 `data_block`，最后读同下标的 `sprite_runtime_t` 取值。`scene_load()` 时把关系表 2560B 像 palette 一样载入 SRAM，并逐条把 `def_slot` 用 `SPRITE_DEF_ADDR()` 移位算出描述槽地址、连同 `SPRITE_DATA_ADDR(data_block)` 数据地址缓存进挂载项（挂载表约 1KiB），渲染热路径零查找、两跳即达像素，也不缓存完整定义；SWITCH/REFRESH 重建挂载项并整体清空运行参数。
+
+**`scene_load()` 分片加载状态机（不忙等、可超时、失败保旧画面）。** 切换/刷新不得假设 2560B 关系表已一次性入 RAM，统一在主循环分步推进，每轮只做一个有界步序（读一段记录或建一批挂载项）后即返回喂狗与 `TMOS_SystemProcess()`：
+
+```c
+/* scene_load 状态，SWITCH 与 REFRESH 共用同一状态机 */
+typedef enum {
+    SCENE_LOAD_IDLE = 0,      /* 空闲 */
+    SCENE_LOAD_LOCATE_REC,    /* 按 SCENE_RECORD_ADDR 定位、校验 rec_magic */
+    SCENE_LOAD_READ_DESC,     /* 读 32B 场景头并校验 rec_crc32 */
+    SCENE_LOAD_READ_SPRITES,  /* 分片读 2560B 关系表 */
+    SCENE_LOAD_READ_PALETTE,  /* 读 512B palette */
+    SCENE_LOAD_BUILD_MOUNT,   /* 移位建 scene_mount_t 与数据源反向索引 */
+    SCENE_LOAD_DONE,          /* 成功，此后才回 F0 */
+    SCENE_LOAD_FAIL,          /* 丢弃半成品、保持旧场景 */
+} scene_load_state_t;
+#define SCENE_LOAD_TIMEOUT_MS   0   /* 语义化占位，M1 按分片读实测回填具体毫秒数 */
+```
+
+任一步记录 `rec_crc32`/槽头 CRC 失败或读得非法几何即转 `FAIL` 回 `ERR_FLASH`，丢弃已建半成品、旧场景与旧画面保持不动；自起始起累计耗时超 `SCENE_LOAD_TIMEOUT_MS` 同样转 `FAIL`。加载期间新场景不上屏，`DONE` 后整帧就绪才切换可见，杜绝半帧（验收见第 11 章首屏与切换目视项）。
 
 不设中间变量表。GLYPH 的运行态就是一段字符串式格号序列 `seq[0..seq_len-1]`，它是渲染唯一数据源，不再有“active image 选其中一帧”的概念；按场景 present 中的 `fmt_mode` 分两条喂值通道、最终汇入同一条 seq 渲染路径，命令与模式不匹配一律 `ERR_BAD_ARG`：NUMERIC 控件收 6B `set_sprite_value_wire_t`（0x21），固件写 `numeric_value` 并由 formatter 自动拆位生成 `seq[]`；RAW 控件收变长 `set_glyph_seq_wire_t`（0x23），格号序列直接覆盖 `seq[]`（如格 0=“豆”、格 1=“包”，发 `[0,1]` 即显“豆包”）。本地传感器则经数据源绑定（`src/ch`，详见 6.3“数据源绑定”）由事件驱动走与 NUMERIC 完全相同的 formatter，无需上位机逐次下发。一个值驱动多个槽位（如十位/个位是两个独立控件）时由多条绑定或多条命令分别喂入，MCU 不维护额外映射。SRAM 运行态包含 flags、`seq_len/seq[]`、`numeric_value`、dirty、cur_frame、last_tick 等合成中间态；SWITCH 与 REFRESH 重建后运行态整体清空。
 
@@ -843,7 +894,7 @@ typedef struct {
 | 精灵池（原索引表框） | 精灵描述槽区，128B 定长槽静态数组 | `sprite_def_t` 128B/槽，槽号 `<<7` 即地址，无索引表/无二分 |
 | 精灵数据 Flash 存储 | 精灵数据区，128B 定长块 | 图像/动画/glyph 像素体，`data_block<<7` 即起始地址 |
 
-RAM 左侧的“精灵运行参数”表达的是节点③ **Value**：当前场景里各精灵“现在显示什么内容”（格号序列、数值、当前帧、dirty 等），它与 Flash 中的场景配置是两套数据、互不嵌套——`scene_mount_t[64]` 是 config 在 SRAM 的投影（关系字段副本＋移位解析后的描述槽/数据地址），`sprite_runtime_t[64]` 是 value，两者仅按下标并行对应。实现上运行态按 64 槽满配静态分配（32B/个、共 2KiB），关系图里画 16 项只是示意、并非数组维度；另一个独立常量 **16** 是单个运行块内 `seq[]` 的最大格数 `GLYPH_SEQ_MAX_CELLS`，即一个精灵一次最多刷 16 个字模，与控制块数量无关。图中的“精灵 index / resource_offset”对应 `def_slot`、`data_block` 经定长移位直接算出的地址，该地址只在 `scene_load()` 后缓存进 SRAM 挂载项；Flash 关系表与描述槽只存稳定槽号/块号、不存易变字节地址，repack 重排时随场景引用一并更新。
+RAM 左侧的“精灵运行参数”表达的是节点③ **Value**：当前场景里各精灵“现在显示什么内容”（格号序列、数值、当前帧、dirty 等），它与 Flash 中的场景配置是两套数据、互不嵌套——`scene_mount_t[64]` 是 config 在 SRAM 的投影（关系字段副本＋移位解析后的描述槽/数据地址），`sprite_runtime_t[64]` 是 value，两者仅按下标并行对应。实现上运行态按 64 槽满配静态分配（32B/个、共 2KiB），关系图里画 16 项只是示意、并非数组维度；另一个独立常量 **16** 是单个运行块内 `seq[]` 的最大格数 `GLYPH_SEQ_MAX_CELLS`，即一个精灵一次最多刷 16 个字模，与控制块数量无关。图中的“精灵 index / resource_offset”对应 `def_slot`、`data_block` 经定长移位直接算出的地址，该地址只在 `scene_load()` 后缓存进 SRAM 挂载项；Flash 关系表与描述槽只存稳定槽号/块号、不存易变字节地址，整库重灌重新编号时随场景引用一并更新。
 
 运行时位块变换（`scene_sprite_t.transform`）规则。一期在渲染路径内实现旋转/镜像/反色这类**一一映射、无需插值**的简单变换，与“改一下发送顺序”等价；扭曲、透视、曝光/调色、任意非 90° 角度、缩放等重运算不在固件做，由上位机离线烘焙成新素材写入 Flash：
 
@@ -899,9 +950,79 @@ GLYPH 是无语义的定宽字模容器：绑定一张单行 glyph sheet，渲�
 - 容错：`src/ch` 在注册表中不存在，场景加载即回 `ERR_BAD_ARG`；reader 读取失败（传感器未就绪）回 `ERR_NOT_READY`，控件显“--”或保留上一帧，绝不写入坏值；
 - 绑定全程只改 SRAM 运行态、不产生任何 Flash 写；反向索引在 `scene_load()` 时按各控件 present 重建，占用计入第 8 章 SRAM 杂项预算。
 
+### 6.3.1 静态 TEXT 渲染（一期固定文案）
+
+- **一期范围**：实现静态 TEXT，文本固定存放在场景实例 `present.text`（定长 `text[23]`＋首字节 `text_len` 长度法、落 Flash），描述槽 `sprite_def_t` 仅存 `font_index`；它不绑数据源、运行期不改串，因此**不需要 SRAM 字符串暂存缓冲**。需要运行时写串、动态 UTF-8 实时排版与暂存缓冲的是二期动态 TEXT（见第 13 章），本期不实现。
+- **渲染流程**：`scene_load()` 后渲染器按 `text_len` 从 Flash 取定长串 → 逐字节/逐码点 UTF-8 解码 → 规范区定长记录二分查 16px 1bpp 字模（缺字扩展区分页查找）→ 按 `present.text_color/bg_color` 上色 → 从实例 `x/y` 左上角单向横排逐字 blit，字宽固定、复用图元缓存 284B 行带，不开帧缓冲或字符串缓冲；遇缺字投 F4 事件、该格留空并继续后续字，不阻塞整串。
+- 不做换行、运行时排版与对齐，与 GLYPH 一样固定左上角起绘；几何裁剪与 transform 统一适用 6.3 第二层规则。标签、Logo、单位等已成美术位图的固定元素仍优先用独立 IMAGE 精灵（见 6.3），TEXT 用于希望走字库复用、便于改文案的短标签。
+
 ### 6.4 系统配置
 
-`sys_config_payload_t` 为 100B，含 16B 鉴权密钥与 `key_seq` 密钥世代号、设备名、当前场景、背光、蜂鸣器、调度开关、时段亮度、熄屏起止时间、整点报时、4组闹钟（`alarm_t` 8B）、传感器采样周期及 `timezone_config_wire_t`（4B）；密钥、key_seq 和时区配置占用在预留字节内安排，不突破 100B。定时熄屏、闹钟和 DST 规则引擎一期仅结构占位，DST 规则仍由上位机计算并下发。
+`sys_config_payload_t` 为 **100B 定长落盘结构**（packed、小端、显式序列化，勿与线路侧 `cfg_blob_wire_t` 混用）。下表为编码前冻结的逐字段偏移，任何增改只能在 `reserved` 内安排并回填本表，不得突破 100B；定时熄屏、闹钟、时段亮度等调度功能一期仅冻结结构、不实现逻辑，DST 规则仍由上位机计算并下发。
+
+| 偏移 | 大小 | 字段 | 说明 |
+| --- | --- | --- | --- |
+| 0 | 16 | `auth_key[16]` | 一芯一密密钥，读入 RAM 用毕清零；线路 `cfg_blob_wire_t` 该段抹 0 |
+| 16 | 2 | `key_seq` u16 | 密钥世代号，改密成功随 CFG A/B 递增 |
+| 18 | 1 | `maintenance` u8 | `CFG_MAINTENANCE` 维护标志，1＝整库重灌维护态（见 5.7），正常运行恒 0 |
+| 19 | 1 | `default_scene_id` u8 | 开机默认场景号 1..16，0 保留 |
+| 20 | 16 | `device_name[16]` | 定长 UTF-8，不足字节填 0 |
+| 36 | 1 | `backlight` u8 | 默认背光亮度 0..255 |
+| 37 | 1 | `buzzer_default` u8 | 蜂鸣器默认使能与占空档 |
+| 38 | 1 | `sched_flags` u8 | 调度开关位：bit0 定时熄屏、bit1 整点报时、bit2 闹钟总使能；bit3..7 保留 |
+| 39 | 1 | `sensor_sample_period_sec` u8 | 采样周期，合法 1..60、默认 5，详见下段 |
+| 40 | 4 | `timezone_config[4]` | 与 `timezone_config_wire_t` 镜像：基准偏移/DST 偏移/使能标志 |
+| 44 | 4 | `sleep_schedule[4]` | 熄屏起止 4×u8：`off_h/off_m/on_h/on_m`，二期启用、一期占位并校验范围 |
+| 48 | 4 | `brightness_plan[4]` | 时段亮度档位，二期启用、一期占位保留 |
+| 52 | 32 | `alarms[4]` | 4 组闹钟，每组 `alarm_t` 8B，结构见下、功能二期 |
+| 84 | 16 | `reserved[16]` | 保留字段，写入须全 0、加载忽略，未来 DST/调度扩展在此安排 |
+
+`alarm_t` 为 8B 定长（4 组共 32B，落在偏移 52..83），位掩码风格、通道与重复均可组合，保留位写入须 0：
+
+```c
+/* sys_config.h —— 闹钟记录，二期实现逻辑、一期冻结结构 */
+typedef struct __attribute__((packed)) {
+    uint8_t  notify_flags;  /* 0：反馈方式 */
+    uint8_t  alarm_mode;    /* 1：bit7 使能 + bit0..2 重复类型 */
+    uint32_t repeat;        /* 2..5：随重复类型解释的掩码/参数 */
+    uint8_t  hour;          /* 6：0..23 */
+    uint8_t  minute;        /* 7：0..59 */
+} alarm_t;                 /* 8B，静态断言 sizeof(alarm_t)==8 */
+
+/* notify_flags 反馈通道（可任意组合，bit6..7 保留） */
+#define ALARM_NOTIFY_SCREEN   (1u << 0)
+#define ALARM_NOTIFY_BUZZER   (1u << 1)
+#define ALARM_NOTIFY_WS2812   (1u << 2)
+#define ALARM_DUR_Pos         3
+#define ALARM_DUR_Msk         (7u << 3)   /* bit3..5 提醒时长档 */
+#define ALARM_DUR_BEEP_ONCE   (0u << 3)   /* 0：“滴”一声，短促单音 */
+#define ALARM_DUR_LONG_1S     (1u << 3)   /* 1：长声持续 1 秒 */
+#define ALARM_DUR_REPEAT_5S   (2u << 3)   /* 2：滴滴＋停顿，持续 5 秒 */
+#define ALARM_DUR_REPEAT_10S  (3u << 3)   /* 3：持续 10 秒 */
+#define ALARM_DUR_REPEAT_30S  (4u << 3)   /* 4：持续 30 秒 */
+#define ALARM_DUR_REPEAT_60S  (5u << 3)   /* 5：持续 1 分钟（6/7 保留） */
+
+/* alarm_mode */
+#define ALARM_ENABLE          (1u << 7)   /* 0＝关闭（字段保留不擦除），1＝使能 */
+#define ALARM_KIND_Pos        0
+#define ALARM_KIND_Msk        0x07u       /* bit0..2 */
+#define ALARM_KIND_ONESHOT    0u          /* 一次性，repeat=0，触发后自失效 */
+#define ALARM_KIND_WEEKLY     1u          /* 按周：repeat 低 7 位星期掩码 */
+#define ALARM_KIND_MONTH_DAY  2u          /* 按日（每月几号）：低 31 位日期掩码 */
+#define ALARM_KIND_MONTHLY    3u          /* 按月：低 12 位月份掩码，命中月内每天响（4..7 保留） */
+
+/* WEEKLY 星期位：bit0＝周一 … bit6＝周日 */
+#define ALARM_WEEK_MON        (1u << 0)
+/* …周二~周日依次 bit1..5、bit6 */
+#define ALARM_WEEK_ALL        0x7Fu       /* 每天 */
+#define ALARM_WEEK_WORKDAY    0x1Fu       /* 周一到周五 */
+#define ALARM_WEEK_WEEKEND    0x60u       /* 周六、周日 */
+/* MONTH_DAY：bit(k-1)＝每月第 k 日，k=1..31，可多日；MONTHLY：bit(m-1)＝第 m 月，m=1..12 */
+#define ALARM_DAY_BIT(k)      (1u << ((k) - 1))
+#define ALARM_MONTH_BIT(m)    (1u << ((m) - 1))
+```
+
+重复语义：`ONESHOT` 的 `repeat` 填 0，到点响一次后自失效（二期实现，运行态先置“本次已触发”，是否回写 Flash 清 `ALARM_ENABLE` 在二期定，避免高频擦写）；`WEEKLY` 用低 7 位星期掩码；`MONTH_DAY` 用低 31 位日期掩码表示每月第几日、可多日；`MONTHLY` 用低 12 位月份掩码，**凡掩码命中的月份，该月每一天的 `hour:minute` 都触发，无年份字段故按年循环**。CFG_SET 整包校验：三个通道位全 0（哑闹钟）、时长档取 6/7、重复类型取 4..7、任一保留位非 0、`hour>23`、`minute>59`、或 `repeat` 落在该类型保留位/与类型不符，一律回 `ERR_BAD_ARG` 整包拒绝；`ONESHOT` 之外 `repeat=0` 亦判非法。单音时长与滴滴/停顿占空节奏由驱动层语义化宏定义并标 `TODO(M0)`，但六档总时长（一声/1s/5s/10s/30s/60s）以此表定死。
 
 传感器采样周期 `sensor_sample_period_sec` 为 1B、单位秒，在预留字节内安排，默认 `SENSOR_SAMPLE_PERIOD_SEC_DEFAULT=5`、合法区间 `SENSOR_SAMPLE_PERIOD_SEC_MIN=1`~`MAX=60`，越界值回落到默认；它决定设备自动测量并刷新 SRAM 缓存的节拍（见 3.4.5），经 CFG_SET 改配置后下一节拍生效，不强制立即采样。
 
@@ -937,12 +1058,12 @@ GLYPH 是无语义的定宽字模容器：绑定一张单行 glyph sheet，渲�
 | auth_response_wire_t | 4B | auth.h | AUTH_RESP 上送的 CMAC 截断 tag |
 | slot_header_t | 20B | flash_layout.h | A/B 槽通用头 |
 | sprite_def_t | 128B | scene_structs.h | 节点①精灵本体，描述槽区定长槽（packed）：type/pixfmt/palette_id/宽高/`data_block`/`data_len`＋解码几何 union，不含坐标/显隐/播放；空槽 type=NULL、槽号 `<<7` 寻址 |
-| scene_desc_t | 32B | scene_structs.h | 场景头：方向/180 标志、palette_id、背景精灵 `background_def_slot` |
+| scene_desc_t | 32B | scene_structs.h | 场景头：方向/180 标志、palette_id、背景精灵 `background_def_slot`、记录魔印 `rec_magic`（空场景=0xFFFF）与记录级 `rec_crc32`，静态断言仍 32B |
 | scene_sprite_t | 40B | scene_structs.h | 节点②场景实例：u16 `def_slot`（空=0xFFFF）+place_flags+transform+有符号 x/y+28B present union，64 条 2560B |
-| scene_slot_payload_t | 3104B（约 3.0KiB） | scene_structs.h | 场景头 32B+关系表 2560B+palette 512B，不含精灵定义；16 场景满载 49664B（约 48.5KiB），单槽 64KiB 余约 15.5KiB |
+| scene_slot_payload_t | 3104B（约 3.0KiB） | scene_structs.h | 场景头 32B+关系表 2560B+palette 512，不含精灵定义；16 场景满载 49664B（约 48.5KiB），单槽 64KiB 余约 15.5KiB；槽内按 `SCENE_RECORD_ADDR()` 等长定位、整槽 A/B 提交 |
 | （动画/glyph 几何） | 并入 sprite_def_t.params | scene_structs.h | 动画帧数/单位图尺寸、glyph 帧数/格几何在描述槽；帧/图集像素与 LZ4 strip table 在数据区块内 |
-| scene_mount_t | 约 16B/槽 | scene_structs.h | SRAM 挂载项：关系字段副本+移位解析出的描述槽/数据地址，64 条约 1KiB，scene_load 重建 |
-| source_binding_idx_t | 见 8 章杂项 | scene_structs.h | SRAM 数据源→脏控件槽反向索引，≤64 项，scene_load 按 present 重建 |
+| scene_mount_t | 16B/槽（冻结） | scene_structs.h | SRAM 挂载项：def_slot/data_block/x/y/place/transform＋缓存 def_addr，64 个=1024B，scene_load 重建，定义见第 8 章 |
+| source_binding_idx_t | 4B/项（冻结） | scene_structs.h | SRAM 数据源→脏控件槽反向索引（src/ch/mount_index），≤64 项=256B，scene_load 按 present 重建，定义见第 8 章 |
 | sprite_runtime_t | 自然对齐，32B/个 | scene_structs.h | 节点③SRAM 运行参数，seq[16]/numeric/帧/over，不含坐标可见性，64 个约 2KiB |
 | disp_rect_wire_t | 11B | disp_structs.h | DISP 矩形头，后随 RGB565 像素，无状态直推 |
 | scene_switch_wire_t | 1B | scene_structs.h | 场景切换载荷，scene_id 取 1~16 |
@@ -967,12 +1088,37 @@ GLYPH 是无语义的定宽字模容器：绑定一张单行 glyph sheet，渲�
 | key_event_wire_t | 1B | report_structs.h | F2 按键事件码，不带 tick |
 | missing_glyph_wire_t | 4B | report_structs.h | F4 缺字 Unicode 码点 |
 | alarm_event_wire_t | 6B | report_structs.h | F5 告警码+reserved+param |
-| sys_config_payload_t | 100B | sys_config.h | 系统配置与闹钟（落盘结构，勿与 cfg_blob_wire_t 混用） |
+| sys_config_payload_t | 100B | sys_config.h | 系统配置落盘结构（勿与 cfg_blob_wire_t 混用），逐字段偏移已冻结见 6.4，含维护标志与 `alarms[4]` |
+| alarm_t | 8B | sys_config.h | 闹钟记录：notify_flags+alarm_mode+repeat u32+hour+minute，4 组占 32B，位定义见 6.4，功能二期 |
 | txn_ctx_t | 约 36B | txn.h | 全局唯一写事务上下文，含 txn_id、目标、总长度、已接收长度、滚动 CRC、暂存地址、最后片 offset/len/CRC 与延迟应答路由 |
 | event_t / event_queue_t | 12B / 约 196B | event_queue.h | 深度 16 的定长事件环形队列 |
 | key_fsm_t | 8B | key_fsm.h | 单键状态机 |
 
 ## 8. SRAM 预算（32KiB，规划值待 map 校准）
+
+第 7 章原“约 16B/槽”的挂载项与“见杂项”的反向索引在此冻结为定长结构，SRAM 结构自然对齐、不加 packed：
+
+```c
+/* scene_structs.h —— SRAM 挂载项：场景关系在 RAM 的投影，scene_load 重建，×MAX_SPRITES(64) */
+typedef struct {
+    uint16_t def_slot;      /* 0：关系副本，空=0xFFFF */
+    uint16_t data_block;    /* 2：数据起始块号副本（数据地址经 SPRITE_DATA_ADDR 即时移位，不另缓存） */
+    int16_t  x;             /* 4：有符号摆放坐标副本 */
+    int16_t  y;             /* 6 */
+    uint8_t  place_flags;   /* 8：HIDDEN 等 */
+    uint8_t  transform;     /* 9 */
+    uint8_t  reserved[2];   /* 10~11：清零 */
+    uint32_t def_addr;      /* 12~15：缓存 SPRITE_DEF_ADDR(def_slot)，渲染热路径免第一跳移位 */
+} scene_mount_t;            /* 16B，64 个=1024B=1KiB，加静态断言 */
+
+/* 数据源→脏控件槽反向索引项，容量 ≤MAX_SPRITES(64)，scene_load 按 present 重建 */
+typedef struct __attribute__((packed)) {
+    uint8_t src;            /* 数据源 id，0 项不建索引 */
+    uint8_t ch;             /* 字段通道 */
+    uint8_t mount_index;    /* 命中的挂载/控件下标 0..63 */
+    uint8_t reserved;       /* 清零 */
+} source_binding_idx_t;    /* 4B，64 项=256B */
+```
 
 | 用途 | 预估 | 说明 |
 | --- | --- | --- |
@@ -983,8 +1129,8 @@ GLYPH 是无语义的定宽字模容器：绑定一张单行 glyph sheet，渲�
 | Flash 搬运缓存 | 4KiB | 与写事务分片对齐 |
 | 图元缓存 | 1KiB | 兼作 GLYPH 逐行合成行缓冲与背景/精灵分块合成行带（最坏全宽 142×2=284B，余约 740B）；当前 palette 另驻至多 512B |
 | 精灵运行态 | 2KiB | 节点③运行参数，64 个按 32B/个封顶（含 16 格 seq），不含坐标可见性 |
-| 场景挂载表 | 1KiB | 当前场景 64 个 `scene_mount_t`（关系副本+移位解析后的描述槽/数据地址），scene_load 重建 |
-| 写事务与杂项 | 1KiB | 全局唯一事务上下文，兼容纳数据源→脏控件槽反向索引（≤64 项、约 0.25KiB 内） |
+| 场景挂载表 | 1KiB | 当前场景 64 个 `scene_mount_t`，冻结 16B/个×64=1024B（关系副本＋缓存 def_addr），scene_load 重建 |
+| 写事务与杂项 | 1KiB | 全局唯一事务上下文，兼容数据源→脏控件槽反向索引 `source_binding_idx_t`（4B×64=256B 固化占用） |
 | 传感器缓存 | 24B | AHT 9B、VEML 13B，落在下方余量内，不另开缓冲 |
 
 合计约 19.5~22.5KiB：精灵三节点拆分后，运行参数 2KiB 之外有场景挂载表 1KiB（含描述槽/数据地址缓存），数据源反向索引并入既有“写事务与杂项”1KiB、不新增独立预算，叠加传感器缓存 24B 后仍留约 6.5KiB 量级余量，总量级可控。M1 拿到真实 map 后必须回填；超预算时按 ringbuffer、图元缓存、搬运缓存的顺序逐级缩减。
@@ -1009,7 +1155,7 @@ GPIO 中断只负责唤醒，主循环每 10ms 调 `key_poll()` 去抖与迁移�
 | M1 BSP 驱动 | 按屏→存储→时钟→外设顺序点亮 | 屏出测试图、W25Q 读写校验、DS1307 走时 | 未开始 |
 | M2 通信通道 | USB CDC 枚举、BLE 广播连接、framer 与 CRC16 启用 | 双通道各自成帧 echo，坏帧可被 CRC 拒绝 | 未开始 |
 | M3 协议骨架 | 分发表、ACK、0x1x 矩形推送 | 上位机推图直接上屏，首个可演示版本 | 未开始 |
-| M4 存储引擎 | 分区、128B 定长槽/块移位寻址、三阶段事务、水位告警与 repack | 写入中断电不损坏旧场景 | 未开始 |
+| M4 存储引擎 | 分区、128B 定长槽/块移位寻址、三阶段事务、水位告警与上位机整库重灌 | 写入中断电不损坏旧场景 | 未开始 |
 | M5 场景与字库 | 精灵引擎、动图节拍、二分字库、缺字补字 | 16 场景切换，文字与动图正常 | 未开始 |
 | M6 外设收口 | 按键、蜂鸣器、WS2812、传感器、RTC 对时 | 0xFx 异步事件全部可上报 | 未开始 |
 | M7 稳定性 | 启用 CRC16、长跑压力、功耗实测 | 对齐 500mA/1mA，连续运行无复位 | 未开始 |
@@ -1083,10 +1229,13 @@ GPIO 中断只负责唤醒，主循环每 10ms 调 `key_poll()` 去抖与迁移�
 
 ### 定长存储与精灵引擎（M4）
 
-- [ ] 静态断言 `sprite_def_t==128`、`scene_desc_t==32`、`scene_sprite_t==40`，场景载荷 3104B、16 场景满载 49664B 不超 SCENE 单槽 65536B；`sprite_runtime_t` 32B/个、64 个 ≤2KiB
-- [ ] 验证 `SPRITE_DEF_ADDR/SPRITE_DATA_ADDR` 移位两跳命中像素，编号边界 2048 描述槽/55296 数据块，空槽/空块为 `0xFFFF`/全 `0xFF`，向非空槽位写入与连续占用越界被拒
+- [ ] 静态断言 `sprite_def_t==128`、`scene_desc_t==32`（加入 `rec_magic/rec_crc32` 后仍为 32B）、`scene_sprite_t==40`、`alarm_t==8`，`SCENE_RECORD_SIZE==3104`、16 条记录满载 49664B 加槽头 20B 不超 SCENE 单槽 65536B；`sprite_runtime_t` 32B/个、64 个 ≤2KiB
+- [ ] 验证 `SPRITE_DEF_ADDR/SPRITE_DATA_ADDR` 移位两跳命中像素，编号边界 2048 描述槽/55296 数据块，空槽/空块为 `0xFFFF`/全 `0xFF`，向非空槽位写入与连续占用越界被拒；`SPRITE_DATA_BLOCKS()` 先按 `data_len×2` 还原字节再取整块，全屏 121552B（`data_len=60776`）正确得 950 块，严防 `ceil(data_len/128)` 类误算
 - [ ] 验证追加分配、写新弃旧产生孤儿只登记水位；占用越 85% 触发 F5 并拒新 BEGIN，空间不足回 `ERR_NO_SPACE`；上位机容量预算拒发与固件硬校验两条路径都测
-- [ ] repack 全流程：存活根集（场景 `def_slot`→`data_block` 递归）紧凑重排、SCENE A/B 原子翻转、旧区擦除，并注入断电点验证不损坏旧场景、引用全部正确迁移
+- [ ] 整库重灌全流程：置 `CFG_MAINTENANCE` 进维护画面→整区擦除描述槽/数据区→全量重写精灵与 16 条场景记录（存活集覆盖全部有效场景、沿 `def_slot`→`data_block` 递归去重）→SCENE A/B 翻转并清标志；在各阶段注入断电点，验证重启据维护标志停留维护模式、绝不挂载引用悬空的半成品，重灌完成后全部引用正确
+- [ ] SCENE 槽内寻址与有效性：`SCENE_RECORD_ADDR()` 对 16 个 scene_id 命中正确偏移，空记录 `rec_magic=0xFFFF` 回 `ERR_NOT_FOUND`、记录 CRC 坏回 `ERR_FLASH`；`scene_load()` 状态机分片加载、超时占位与失败保旧画面，DONE 后才回 F0
+- [ ] 配置冻结校验：`sys_config_payload_t` 100B 偏移表与 `alarm_t` 8B 静态断言通过；闹钟通道全 0、时长档 6/7、类型 4..7、保留位非 0、时分越界、repeat 与类型不符均回 `ERR_BAD_ARG`
+- [ ] 静态断言 `scene_mount_t==16`（64 个=1024B）、`source_binding_idx_t==4`（64 项=256B）；静态 TEXT 固定串走字库二分横排 blit、缺字 F4 且不占字符串暂存缓冲
 - [ ] 几何裁剪黄金向量：负坐标带源偏移、右/下半出界只画交集、全出界整精灵跳过不报错、旋转先变换后求交、NV3007 写窗口恒等于交集矩形；宽/高 0 或超 int16 加载回 `ERR_BAD_ARG`
 - [ ] GLYPH：RAW 超 `max_cells` 回 `ERR_BAD_ARG`，NUMERIC 数位超容量不砍高位而走 over、`INT32_MIN` 不取负走过低，量程越界显“过高/过低”，单行不换行、左上角单向起绘
 - [ ] 数据源绑定：`SOURCE_READY` 经 ≤64 项反向索引命中脏槽、reader 输出 int32 定点（无浮点）经 formatter 成 seq；非法 `src/ch` 加载即 `ERR_BAD_ARG`，reader 未就绪回 `ERR_NOT_READY` 显“--”/保上一帧
@@ -1126,18 +1275,18 @@ GPIO 中断只负责唤醒，主循环每 10ms 调 `key_poll()` 去抖与迁移�
 4. 调度风险：扇区擦除最坏约 400ms，若忙等轮询会饿死 TMOS、错过 BLE 连接事件；已定为非阻塞状态机，M0 实测长擦除下不断连；
 5. OTA 容量风险：OTA 区仅 256KiB，app 镜像超限则无法升级，M0 出 map 后硬性核对，必要时从精灵区（原 POOL 物理空间，0x100000 起）割让并同步重算描述槽 2048 个、数据块 55296 个的容量与 5.4 宏；
 6. 字库容量风险：规范区 8105 字 16px 字模与 256KiB 几乎贴线，M5 前用真实字库文件核算；
-7. 剩余待定工程项：BLE 协商后实际通知载荷（兜底 20B 已先行定义）、USB 枚举是否定稿 CDC、精灵区 85% 水位阈值与扇区擦除/repack 耗时的实测回填，编码期逐项收口。
+7. 剩余待定工程项：BLE 协商后实际通知载荷（兜底 20B 已先行定义）、USB 枚举是否定稿 CDC、精灵区 85% 水位阈值与扇区擦除/整库重灌耗时的实测回填，编码期逐项收口。
 8. 蜂鸣器代料驱动适配风险：测试代料 3.3V 蜂鸣器+1N4148 与量产 5V 件+1N5819 驱动条件不同；谐振频率已按资料标称取 `BUZZER_RESONANT_FREQ_HZ=2700`（2.7k±300），待 M1 板级复核响度与频偏，安全占空比代料期限定 duty≤30%、临时 3.3V 供电或串阻、摸管温，量产换回 5V 件后复测，协议侧频率/时长/占空比边界已固定，不随代料改动。
 9. 显示与单 SPI 总线风险：NV3007 与 W25Q64 共用同一条 SPI、硬件上禁止并行，渲染的“读 Flash 源”与“写屏”只能经仲裁层串行交替，CS/波特率切换与扇区擦除窗口都会挤占局部刷新吞吐，`DIRTY_RECT_PIXELS_MAX` 必须把单总线 CS 切换开销计入并在 M1 实测；NV3007 无 MISO 读回，初始化成功与否不可读确认，GRAM 偏移、MADCTL、RGB565 字节序只能靠测试图目视定参，失败仅置 `LCD_INIT_FAILED` 降级而不阻塞其他业务；本板未接 TE，大面积更新的撕裂留二期硬件评估。
 
 ## 13. 二期与暂不实现项
 
-- 动态 TEXT 精灵的字符串暂存缓冲与 UTF-8 实时排版；
+- 动态 TEXT 精灵的字符串暂存缓冲与 UTF-8 实时排版（静态固定文案 TEXT 已在一期实现，见 6.3.1；本条仅指运行时改串与实时排版能力）；
 - GLYPH 小数点窄符号与比例字距（定宽负号一期已支持，贴宽收紧留二期）；GLYPH 竖排、右对齐（透明空格格左填充）；
 - 精灵非 1× 整数倍缩放（zoom 2x~8x 最近邻重采样，位域已占位、一期加载拒绝，`TODO(M1)`）；
 - LZ4 背景条带随机恢复；
 - BLE SMP 链路级加密；
-- 定时熄屏、亮度计划、整点报时与闹钟的功能实现（结构已占位）。
+- 定时熄屏、亮度计划、整点报时与闹钟的调度功能实现（`sys_config_payload_t` 偏移与 `alarm_t` 8B 结构已在 6.4 一期冻结，二期只实现到时调度与提醒驱动）。
 - F3 传感器主动上报：一期只保留子码、采样结果靠 GET 拉取，二期再启用周期/阈值推送，载荷沿用 9B/13B 数据体。
 
 ## 配套飞书文档（需要权限，如需读取可以问我要）
