@@ -77,8 +77,8 @@ void test_aht30_run(void)
     crc_ok = (aht30_crc8(data, 6) == data[6]);
     humidity_raw = ((uint32_t)data[1] << 12) | ((uint32_t)data[2] << 4) | (data[3] >> 4);
     temperature_raw = (((uint32_t)data[3] & 0x0Fu) << 16) | ((uint32_t)data[4] << 8) | data[5];
-    humidity_centi = (int32_t)((humidity_raw * 10000u) >> 20);
-    temperature_centi = (int32_t)((temperature_raw * 20000u) >> 20) - 5000;
+    humidity_centi = (int32_t)((humidity_raw * 625u) >> 16);
+    temperature_centi = (int32_t)((temperature_raw * 1250u) >> 16) - 5000;
 
     if (data[0] & 0x80u) {
         board_test_print_status("AHT30.STATUS", 0, "sensor busy after 80 ms");
@@ -93,14 +93,32 @@ void test_aht30_run(void)
         board_test_print_status("AHT30.CRC", 0, "CRC mismatch");
     } else {
         char detail[96];
+        char raw_detail[128];
+        int32_t temperature_abs = temperature_centi < 0
+                                  ? -temperature_centi
+                                  : temperature_centi;
         snprintf(detail,
                  sizeof(detail),
-                 "RH=%ld.%02ld%%C Temp=%ld.%02ld C",
+                 "RH=%ld.%02ld%% Temp=%s%ld.%02ld C",
                  (long)(humidity_centi / 100),
                  (long)(humidity_centi % 100),
-                 (long)(temperature_centi / 100),
-                 (long)(temperature_centi < 0 ? (-temperature_centi) % 100 : temperature_centi % 100));
+                 temperature_centi < 0 ? "-" : "",
+                 (long)(temperature_abs / 100),
+                 (long)(temperature_abs % 100));
+        snprintf(raw_detail,
+                 sizeof(raw_detail),
+                 "raw=%02X %02X %02X %02X %02X %02X %02X RH_raw=%lu T_raw=%lu",
+                 data[0],
+                 data[1],
+                 data[2],
+                 data[3],
+                 data[4],
+                 data[5],
+                 data[6],
+                 (unsigned long)humidity_raw,
+                 (unsigned long)temperature_raw);
         board_test_print_status("AHT30.CRC", 1, "CRC OK");
+        board_test_print_status("AHT30.RAW", 1, raw_detail);
         board_test_print_status("AHT30.READ", 1, detail);
     }
 }
