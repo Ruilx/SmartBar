@@ -25,7 +25,7 @@
 3. W25Q64 读写、扇区擦除、页编程和掉电复读；〔V1.0：读/写/擦通过，来料可能非 Winbond，按 JEDEC 兼容驱动〕
 4. DS1307 走时、读写和上电保持；〔V1.0：外接 32.768kHz 晶振走时通过〕
 5. AHT30、VEML6040 I2C 识别与单次读取；〔V1.0：AHT30 通过；VEML6040 未测、待 V1.2〕
-6. PB22 去抖、短按、双击、普通长按和开关机长按；〔V1.0：尚未点测〕
+6. PB22 去抖、短按、双击、普通长按（1.5s `KEY_LONG_PRESS`）与运行态长按（3s `KEY_POWER_HOLD`，事件保留、功能另行冻结，不与开机擦除/硬件 ISP 混用）；〔V1.0：尚未点测〕
 7. 蜂鸣器、背光和 WS2812 各自独立点测；〔V1.0：蜂鸣鸣响通过、背光改 10Ω 后点亮（PWM 标定待），WS2812 封装不兼容待 V1.2〕
 8. USB CDC 枚举、收发和跨包逻辑帧；〔V1.0：USB CDC 串口模拟通过，跨包逻辑帧正式验证待 M2〕
 9. BLE 广播、连接、MTU 协商、通知/写请求和断连重连；〔V1.0：割线修复 VINTA 后蓝牙连通通过，MTU/长连/断连重连待 M2〕
@@ -59,6 +59,7 @@
 - [ ] 峰值超预算时按 ringbuffer、图元缓存、搬运缓存顺序缩减并记录
 - [ ] 实测分块合成峰值：全宽行带 284B（`COMPOSIT_LINE_BYTES_MAX`）须落在 1KiB 图元缓存内，含 IDX 解包、palette 查色与 90/270 按列读时不溢出，确认不新增常驻缓冲
 - [ ] 实测 16MHz SPI 下“读背景+精灵裁决+送屏”的逐像素吞吐，标定 `DIRTY_RECT_PIXELS_MAX`（25fps 单帧最大脏矩形像素数），验证超限拆多帧/局部降帧策略
+- [ ] 内置素材构建验收：核对 `booting.png/clock.png/maintenance.png/scene_invalid.png` 均为 428×142、32bpp ARGB 且文件名无零宽字符；构建脚本旋转为 142×428 RGB565/LZ4 条带资产并校验目录长度与 CRC；通用错误 ID 2 固定复用 maintenance 兜底、场景载入失败 ID 5 指向 scene_invalid、擦除警告框不占新增 builtin asset ID
 
 ### TRNG
 
@@ -90,13 +91,15 @@
 - [ ] 片外 Flash 兼容料：用通用 JEDEC 命令驱动、上电读 JEDEC ID 仅识别记录与容量核对，验证不写死 Winbond 厂商号、同容量同命令替代料可正常读/写/擦，几何不符触发 `ALARM_FLASH_FAULT`
 - [ ] 验证 `SPRITE_DEF_ADDR/SPRITE_DATA_ADDR` 移位两跳命中像素，编号边界 2048 描述槽/55296 数据块，空槽/空块为 `0xFFFF`/全 `0xFF`，向非空槽位写入与连续占用越界被拒；`SPRITE_DATA_BLOCKS()` 先按 `data_len×2` 还原字节再取整块，全屏 121552B（`data_len=60776`）正确得 950 块，严防 `ceil(data_len/128)` 类误算
 - [ ] 验证追加分配、写新弃旧产生孤儿只登记水位；占用越 85% 触发 F5 并拒新 BEGIN，空间不足回 `ERR_NO_SPACE`；上位机容量预算拒发与固件硬校验两条路径都测
-- [ ] 整库重灌全流程：置 `CFG_MAINTENANCE` 按 `maint_state_t`（ENTER→ERASE→PROGRAM→VERIFY→DONE）推进，内置维护画面取自片内 `.builtin_assets`、在精灵区擦空时仍可显示→整区擦除描述槽/数据区→全量重写精灵与 16 条场景记录（存活集覆盖全部有效场景、沿 `def_slot`→`data_block` 递归去重）→SCENE A/B 翻转并清标志；在每个状态注入断电点，验证重启读到 `maintenance=1` 一律停留维护模式、不做断点续传、等待上位机整体重灌，绝不挂载引用悬空的半成品，重灌完成后全部引用正确、`maintenance=0` 才回 NORMAL
-- [ ] SCENE 槽内寻址与有效性：`SCENE_RECORD_ADDR()` 对 16 个 `scene_id=0..15` 命中正确偏移，`scene_valid=false` 或 `rec_magic=0xFFFF` 回 `ERR_NOT_FOUND`、有效记录 CRC 坏回 `ERR_FLASH`；`scene_load()` 状态机分片加载、超时占位与失败保旧画面，DONE 后才回 F0
-- [ ] 配置冻结校验：`sys_config_payload_t` 100B 偏移表与 `alarm_t` 8B 静态断言通过；闹钟通道全 0、时长档 6/7、类型 4..7、保留位非 0、时分越界、repeat 与类型不符均回 `ERR_BAD_ARG`
-- [ ] 静态断言 `scene_mount_t==16`（64 个=1024B）、`source_binding_idx_t==4`（64 项=256B）；静态 TEXT 固定串走字库二分横排 blit、缺字 F4 且不占字符串暂存缓冲；按字节校验 `text_len≤23`：全汉字最多 7 个（21B）、ASCII 最多 23 个，`text_len>23` 或末尾 UTF-8 码点被截断一律 `ERR_BAD_ARG`，上位机按字节预警
+- [ ] 整库重灌全流程：置 `CFG_MAINTENANCE` 按 `maint_state_t`（ENTER→ERASE→PROGRAM→VERIFY→DONE）推进，内置维护画面取自片内 `.builtin_assets`、在精灵区擦空时仍可显示→整区擦除描述槽/数据区→全量重写精灵与 16 条场景记录（存活集只覆盖 `scene_valid=TRUE`、magic 与记录/槽 CRC 完整且可加载的场景，跳过未启用/空和损坏记录、沿 `def_slot`→`data_block` 递归去重）→SCENE A/B 翻转并清标志；在每个状态注入断电点，验证重启读到 `maintenance=1` 一律停留维护模式、不做断点续传、等待上位机整体重灌，绝不挂载引用悬空的半成品，重灌完成后全部引用正确、`maintenance=0` 才回 NORMAL
+- [ ] SCENE 槽内寻址与有效性（正交三态）：`SCENE_RECORD_ADDR()` 对 16 个 `scene_id=0..15` 命中正确偏移；未启用/空（`scene_valid=false` 或 `rec_magic=0xFFFF`）回 `ERR_NOT_FOUND` 静默跳过不告警，`scene_valid=true` 但 magic/CRC 坏回 `ERR_FLASH` 并显示内置“场景载入失败”全屏提示画面 `BUILTIN_ASSET_ID_SCENE_LOAD_FAIL`（源 `scene_invalid.png`）、验证设备不盲信上位机 valid；`scene_load()` 分片加载、超时占位与失败保旧画面，DONE 后才回 F0；空库/整圈无可加载场景落 `BUILTIN_ASSET_ID_MAINTENANCE` 维护画面（maintenance 仍为 0、不拒普通写、下发首个可加载场景 REFRESH 后自动离场）
+- [ ] 配置冻结校验：`sys_config_payload_t` 100B 偏移表与 `alarm_t` 8B 静态断言通过；闹钟通道全 0、时长档 6/7、类型 4..7、保留位非 0、时分越界、repeat 与类型不符均回 `ERR_BAD_ARG`；`temp_unit` 落偏移 84 仅接受 0/1（余值 BAD_ARG 不回落）、原预留划成 `reserved[15]`（85..99）后静态断言仍 `==100`，合法切换不触发 I2C、只从 SRAM 缓存重算扇出
+- [ ] 静态断言 `scene_mount_t==16`（64 个=1024B）、`source_binding_idx_t==4`（64 项=256B）；静态 TEXT 固定串走字库二分横排 blit、缺字 F4 且不占字符串暂存缓冲；按字节校验 `text_len≤23`：全汉字最多 7 个（21B）、ASCII 最多 23 个，`text_len>23` 或末尾 UTF-8 码点被截断一律 `ERR_BAD_ARG`，上位机按字节预警；动态 TEXT 槽体 `dyn_text_slot_t==24`×4=96B ＋ 属主表 `dyn_owner[4]` 4B、常驻合计 100B 编译期静态（不 malloc、无哈希/二级指针），`CMD_SCENE_SET_TEXT(0x24)` 经属主表 O(4) 领用/同 sprite_id 复用/`text_len=0` 释放/4 个不同 id 占满后新 id 回 `ERR_NO_SPACE`（已占用 id 覆盖不报错）/超长与坏 UTF-8 拒绝，SWITCH/REFRESH 重置属主表全量回收、全程零 Flash 写且复用 UTF-8 解码
 - [ ] 几何裁剪黄金向量：负坐标带源偏移、右/下半出界只画交集、全出界整精灵跳过不报错、旋转先变换后求交、NV3007 写窗口恒等于交集矩形；宽/高 0 或超 int16 加载回 `ERR_BAD_ARG`
-- [ ] GLYPH：RAW 超 `max_cells` 回 `ERR_BAD_ARG`，NUMERIC 数位超容量不砍高位而走 over、`INT32_MIN` 不取负走过低，量程越界显“过高/过低”，单行不换行、左上角单向起绘
+- [ ] GLYPH：RAW 超 `max_cells` 回 `ERR_BAD_ARG`，NUMERIC 数位超容量不砍高位而走 over、`INT32_MIN` 不取负走过低，量程越界显“过高/过低”，单行不换行、左上角单向起绘；`proc_id` 封闭枚举仅 0..3（直通/12 小时/个位/十位）、未知值或 RAW/TEXT 带非 0 均 `ERR_BAD_ARG`，`range_min/max` 存 canonical centi、切摄氏华氏物理量程与 over 不变；RAW glyph 资源缺失或格号越 `frame_count` 静默留空并输出一条可关 `LOG_WARN`、不发 F4
 - [ ] 数据源绑定：`SOURCE_READY` 经 ≤64 项反向索引命中脏槽、reader 输出 int32 定点（无浮点）经 formatter 成 seq；非法 `src/ch` 加载即 `ERR_BAD_ARG`；容错三态——首次无旧值（EMPTY）失败回 `ERR_NOT_READY` 显“--”，曾 VALID 后失败转内部 STALE、保留最后有效 int32 与 tick 不清零不写坏值，恢复首拍成功回 VALID 并投 `SOURCE_READY` 置脏刷新；线路 EMPTY/BUSY/VALID 三态枚举不变、STALE 仅 SRAM 内部位
+- [ ] SOURCE_READY 更新链路（RUNTIME 9.3）：采样按物理源调度、同屏多控件绑同一源一个周期只测一次，秒节拍按 `sensor_sample_period_sec` 分频、I2C 非阻塞不饿 BLE，SENSOR_REFRESH 与周期到点共用同一完成回调；`SOURCE_READY` 仅内部事件、绝不产生线路 F3；一次事件经反向索引扇出全部绑定控件、无匹配控件时只更缓存不置脏；控件级 seq/over 逐格去重——值不变不置 DIRTY 不重绘，数值/小数位/over/“--”状态变化才置脏；DIRTY 在第 4 步置位、下一轮第 3 步才渲染且 I2C 回调不直接写屏；`scene_load` 后 VALID 缓存立即灌值、EMPTY 先显“--”且切换不触发物理采样；线路 SET_VALUE 受理即置脏不走去重，与本地事件共用同一 formatter
+- [ ] 第十四轮数据源枚举与温度单位收口（SCENE 6.3 / RUNTIME 9.4 / PROTOCOL 3.4）：`BIND_SRC_*=0..4` 与分 src 的 ch 枚举可稳定编解码、非法 `src/ch` 加载即 BAD_ARG，线路 `SENSOR_ID_*` 与绑定 `BIND_SRC_*` 两套编号不相等也不互相 cast；canonical 全程保留 centi、显示向零截断且只量化一次（2516→摄氏 251/华氏 772）、华氏 decimals=2 拒绝、全链路无浮点；温度单位 RAW 绑 `SYS.TEMP_UNIT` 换格号与温度数字同帧更新、切单位零额外 I2C 且仅扇出单位/温度两组绑定；三个固定清洗函数行为与“W25Q64 不可执行、无微码/VM”红线可验证；SET_VALUE 绑定控件拒收、SET_TEXT 影子池各边界；静态断言 `scene_sprite_t==40`、`sys_config_payload_t==100`、`dyn_text_slot_t==24`、槽池 96B ＋ 属主表 `dyn_owner[4]` 4B、动态 TEXT 常驻合计 100B
 
 ### OTA 升级路径
 
@@ -115,10 +118,10 @@
 
 - [ ] 静态断言 `rtc_set_wire_t==7`、`timezone_config_wire_t==4`；RTC BCD 往返/非法 CH/12 小时/闰年大小月用例沿用既有要求并复测；TZ 边界用例：utc 取 -48/+56 与越界值、dst 取 0/+8 与越界值、标志位非 0/1 均 BAD_ARG，**半小时（如 +22）与 45 分（如 +23/+51）非整点偏移合法通过、不做整点对齐**，固件不引用 IANA 库
 - [ ] 改密 CMAC 闭合：断言 `CHANGE_KEY_DIR_TAG=0x02` 区别握手 0x01，用 known-answer 向量验证 `tag=Truncate32(CMAC(old_key,0x02‖enc_new_key[16]))`、输入为密文非明文，错 tag 回 CRC_MISMATCH 且 fail_count 不增、成功后 key_seq 递增，旧钥/旧世代迟到重放被拒、世代不回退
-- [ ] 出厂复位（唯一擦用户数据路径，两步手势＋独立确认长按，无线路命令、不可远程）：开机进入用户模式起 3000ms 武装窗口（`FACTORY_ARM_WINDOW_MS=3000u`）内按下并保持满 3s POWER_HOLD 只进入确认态、断言此刻零擦除；松开后独立按住并持续满 `FACTORY_CONFIRM_HOLD_MS=5000u` 执行擦除，并经 `FACTORY_ERASE_WAIT_MS=5000u` 提示约 5s 重启；验证密钥回 UID 默认、key_seq 归 0、sys_config 回默认、SCENE/精灵区/FONT_EXT 被擦而规范字库/`.builtin_assets`/OTA 区保留，复位可重复幂等、不依赖网络，Flash 故障才停留错误画面报 ALARM_FLASH_FAULT；确认态收到 CLICK/DOUBLE/LONG、确认按压提前释放或 `FACTORY_CONFIRM_TIMEOUT_MS` 超时须取消，窗口外 POWER_HOLD、任意 LONG/CLICK 误触反例必须确认不擦任何数据
+- [ ] 出厂复位（唯一擦用户数据路径，单按钮两段式手势＋独立确认长按，无线路命令、不可远程）：开机进入用户模式起 3000ms 武装窗口（`FACTORY_ARM_WINDOW_MS=3000u`）内按下过 20ms 去抖即进入擦除警告态、全屏警告框，断言此刻零擦除且不要求按满 3s、第一步释放不折算 CLICK；必须先释放再二次按下并独立持续满 `FACTORY_CONFIRM_HOLD_MS=5000u` 才执行擦除，并经 `FACTORY_ERASE_WAIT_MS=5000u` 提示约 5s 重启；三类取消（进框后从未松开超 `FACTORY_CONFIRM_TIMEOUT_MS=5000u`、松开后 5s 内不再按、二次按未满 5s 释放）均回正常系统不擦；警告态吞掉 key_fsm 全部事件；验证密钥回 UID 默认、key_seq 归 0、sys_config 回默认、SCENE/精灵区/FONT_EXT 被擦而规范字库/`.builtin_assets`（含维护图与“场景载入失败”提示画面）/OTA 区保留，复位可重复幂等、不依赖网络，Flash 故障才停留错误画面报 ALARM_FLASH_FAULT；窗口外 POWER_HOLD、任意 LONG/CLICK 误触反例必须确认不擦任何数据
 - [ ] 可靠重放语义（PROTOCOL 3.5）：只读命令任意重发结果一致；实时覆盖写同参重放终态相同且无累积副作用；RES 重复片幂等不二次 page program、进行中重发 BUSY；CFG_SET/CHANGE_KEY 提交中重发 BUSY、同 blob 完成后重发不再翻转 A/B；响应丢失由上位机超时重发驱动、设备无应答重推队列；F2/F4/F5 单向丢失不补
 - [ ] FONT_EXT 协议边界：zone=3 时 `type=RES_TYPE_FONT_GLYPH(0x10)`、target_id 固定 0、流内 u32 codepoint 自描述且与 F4 码点对齐，非法 (zone,type) BAD_ARG，独立水位满报 ALARM_FONT_EXT_FULL；扩展字索引物理布局在 M5 前保持 TODO、不提前实现
-- [ ] CFG_SET 整包：device_name 合法 UTF-8（截断码点/中段 0x00 拒绝）、内嵌时区同 TZ 范围、sleep_schedule/brightness_plan/reserved/保留位一期非 0 拒绝、`default_scene_id=0..15`（无效场景启动时环形寻找首个有效场景）与 backlight 范围、密钥段全 0，任一不过整包失败不部分生效
+- [ ] CFG_SET 整包：device_name 合法 UTF-8（截断码点/中段 0x00 拒绝）、内嵌时区同 TZ 范围、sleep_schedule/brightness_plan/reserved/保留位一期非 0 拒绝、`default_scene_id=0..15`（启动/环扫时环形寻找首个可加载场景，整圈无可加载则进内置维护画面）与 backlight 范围、密钥段全 0，任一不过整包失败不部分生效
 - [ ] 容量口径：CAP `pool_free_bytes` 恒等于数据区空闲 128B 块数×128、不混入描述槽余量，描述槽耗尽走 85% F5；与上位机全量求和预算、BEGIN 硬校验三条路径口径一致
 
 ### 协议收口（第九轮·第三次重审）
@@ -126,7 +129,7 @@
 - [ ] 编译期/运行断言 `OTA_PARAM_MAGIC==0x4F504152('OPAR')` 且不等于 `OTA_IMAGE_MAGIC('OTAH')`；`copy_progress` 全链路按字节（0..image_len）解释，构造 COPYING 断电点验证恢复时回退所在页边界重擦重写、续传后整镜像 CRC 一致，不允许按页号解释
 - [ ] TZ_SET 事务模型：与 RES/CFG_SET/CHANGE_KEY 共用 `g_txn` 互斥（忙回 BUSY），仅替换 sys_config 4B 时区段走 CFG A/B，F0 严格在翻转成功后返回、注入 Flash 失败回 FLASH 且活动槽旧值不变，提交中重发 BUSY、完成后同 blob 不二次翻转；RTC_SET 对照验证不占 `g_txn`、I2C 成功即 F0
 - [ ] FONT_EXT 线路条目：静态断言 `font_glyph_entry_wire_t==10`，16×16 1bpp 位图 `bitmap_len==32` 且多条目流可跨 RES_DATA 帧正确重组；width/height=0 或超 32、pixel_format≠0、flags≠0、bitmap_len≠stride×height、codepoint 越代理区/超 0x10FFFF/命中规范只读区、同事务重复码点逐类构造反例确认 END 整事务拒绝且不落任何条目
-- [ ] PB22 三路径隔离（更正早期上电双档模型）：① 上电按住进 CH582 硬件 ISP 烧录任意版本后，校验片外 sys_config/密钥/key_seq/SCENE/精灵/FONT_EXT/DS1307 逐字节不变（ISP 不访问 W25Q64）；② 应用级 zone=OTA 不限制版本，bootloader 损坏仍能靠 ISP 重刷；③ 运行态 CLICK 在 `0..15` 循环切有效场景且监测全程无 Flash 写/擦动作、跳过 `scene_valid=false`，DOUBLE 与 LONG 一期无业务动作（LONG 仍 F2 上报、手势位预留二期 SMP 清除绑定，一期无持久绑定可解）；开机窗口 3s POWER_HOLD 仅进入确认态，确认态只有新的独立 5 秒确认长按到时才允许擦除调用；`FACTORY_ARM_WINDOW_MS=3000u`/`FACTORY_CONFIRM_HOLD_MS=5000u`/`FACTORY_ERASE_WAIT_MS=5000u` 为评审给定产品初值（仍宏化、M0 复核手感），仅 `FACTORY_CONFIRM_TIMEOUT_MS` 留 TODO(M0) 不写死
+- [ ] PB22 三路径隔离（更正早期上电双档模型）：① 上电按住进 CH582 硬件 ISP 烧录任意版本后，校验片外 sys_config/密钥/key_seq/SCENE/精灵/FONT_EXT/DS1307 逐字节不变（ISP 不访问 W25Q64）；② 应用级 zone=OTA 不限制版本，bootloader 损坏仍能靠 ISP 重刷；③ 运行态 CLICK 在 `0..15` 环形切到下一个可加载场景且监测全程无 Flash 写/擦动作（未启用/空静默跳过、valid=1 损坏跳过并告警、整圈空进维护画面），DOUBLE 与 LONG 一期无业务动作（LONG 仍 F2 上报、手势位预留二期 SMP 清除绑定，一期无持久绑定可解），并以时间轴单测断言长按抑制：一旦本次按压发出 LONG/POWER_HOLD，释放沿不补 CLICK、不开双击窗、不与释放后下一次按压组 DOUBLE，仅按住不足 1.5s 的短按释放才进双击判定（DOUBLE 须两次按压均短于 LONG 阈值）；开机窗口内按住去抖即进擦除警告态（不要求按满 3s），只有“先释放再二次按下独立满 5s”这一确认长按到时才允许擦除调用；`FACTORY_ARM_WINDOW_MS=3000u`/`FACTORY_CONFIRM_TIMEOUT_MS=5000u`/`FACTORY_CONFIRM_HOLD_MS=5000u`/`FACTORY_ERASE_WAIT_MS=5000u` 均为评审给定产品初值（仍宏化、去抖复用 20ms、M0 复核手感）
 - [ ] 配置字段合法值：`maintenance` 仅 0/1、`buzzer_default` 仅 bit7 可变（bit6..0 非 0 拒绝）、`sched_flags` 一期仅 0x00、`sensor_sample_period_sec` 越界整包拒绝不回落，分别构造非法包确认整包 BAD_ARG、不部分生效
 - [ ] 跨册一致性核查：确认全库不再出现“越界回落默认”表述，PROTOCOL/SCENE/AGENTS/PLAN_RISK 对传感器周期、CH582 硬件 ISP 名称、OTA magic 与 copy_progress 单位的措辞完全一致
 
@@ -142,9 +145,10 @@
 - [ ] I2C 上拉与地址实测 AHT30（温湿度）、VEML6040（RGBC）通信，验证 centi 定点换算、负数温度与原始计数透传，测量耗时与 BUSY 状态机
 - [ ] 用 REFRESH/GET/STATUS 三命令验证 EMPTY/BUSY/VALID 三态迁移、`0xFF` 仅 REFRESH 接受、测量中 BUSY 与缓存 NOT_READY；验证 `sensor_sample_period_sec` 在 1~60 内可配、默认 5s、取 0 或 61 等越界值整包 `ERR_BAD_ARG` 拒绝且当前周期不被改写（无静默回落默认路径）、合法配置改后下一节拍生效，M6 结合长连功耗复核上下限
 
-### 二期：动态 TEXT（本批只记录不实现）
+### 二期：动态 TEXT 增强（一期先做受限整串替换，设计见 SCENE 6.3.1）
 
-- [ ] 定动态字符串最大长度与共享暂存缓冲（拟 64~128B 单缓冲）
+- [ ] 一期范围（随 M5 实现）：23B 定长 SRAM 影子池（`dyn_text_slot_t` 24B/槽、`DYNAMIC_TEXT_MAX=4`）、`CMD_SCENE_SET_TEXT(0x24)` 整串替换、复用现成 UTF-8 解码、零 Flash 写，不做模板拼接
+- [ ] 二期增强：模板字符串/多值插值（一个 TEXT 绑多个源运行时拼装）与更长共享暂存缓冲（拟 64~128B）
 - [ ] 评估 UTF-8 解码代码体积，验证定长字库 O(1) 索引与扩展区分页查找
 - [ ] 渲染复用 GLYPH 逐行合成缓冲，不新增帧缓冲
 
@@ -165,7 +169,7 @@
 
 ## 13. 二期与暂不实现项
 
-- 动态 TEXT 精灵的字符串暂存缓冲与 UTF-8 实时排版（静态固定文案 TEXT 已在一期实现，见 6.3.1；本条仅指运行时改串与实时排版能力）；
+- 动态 TEXT 的模板字符串/多值插值、更长暂存缓冲与 UTF-8 实时排版（一期已落地 23B 影子池＋`CMD_SCENE_SET_TEXT` 整串替换，见 6.3.1；本条仅指一期未做的模板拼接与长缓冲）；
 - GLYPH 小数点窄符号与比例字距（定宽负号一期已支持，贴宽收紧留二期）；GLYPH 竖排、右对齐（透明空格格左填充）；
 - 精灵非 1× 整数倍缩放（zoom 2x~8x 最近邻重采样，位域已占位、一期加载拒绝，`TODO(M1)`）；
 - LZ4 背景条带随机恢复；
@@ -173,4 +177,23 @@
 - 定时熄屏、亮度计划、整点报时与闹钟的调度功能实现（`sys_config_payload_t` 偏移与 `alarm_t` 8B 结构已在 6.4 一期冻结，二期只实现到时调度与提醒驱动）；提醒驱动含蜂鸣器节拍、片外“自创声音”节拍参数（无源蜂鸣器只支持频率/节拍、不支持录音）与 WS2812 同步闪烁，波形参数待 V1.2 回板 M0 标定。
 - F3 传感器主动上报：一期只保留子码、采样结果靠 GET 拉取，二期再启用周期/阈值推送，载荷沿用 9B/13B 数据体。
 - 精灵区运行时空闲后台 CRC 全盘巡检：一期仅在上电/切换/刷新的 `VERIFY_DATA` 必经路径校验持久 CRC，二期再评估低负载周期巡检与坏块隔离上报。
+
+## 14. 更改记录与上位机联动新增项
+
+> 本章为 2026-12-23 配合 host-app 上位机决策 D1~D10 追加。第 10~13 章冻结正文不改写，新增工作项、风险与里程碑影响统一在此登记，协议细节回链 PROTOCOL 段末更改记录与 `docs/BURNER_PROTOCOL.md`。
+
+### 14.1 新增编码工作项
+
+1. **主固件 GATT 属性表（挂钩 M0/M2，D2）**：当前 `ble_gatt` 仅 transport 空壳，需按冻结 UUID 补 primary service＋writeWithoutResponse＋notify 三属性；M2“双通道各自成帧”验收口径一期改为**主固件 BLE 单通道成帧**，USB CDC 枚举移至 Burner 独立映像验收；
+2. **GET_UID 与默认密钥派生（挂钩 M0/M3，D1/D9）**：实现 `CMD_SYS_GETUID(0x04)`（白名单、8B UID）、CH582 UID 读取 BSP 与 `K_default=AES-128-CMAC(K_factory, 0x10‖UID[8])`；FIPS-197/RFC4493 公开向量＋双方派生已知答案向量进板端单测，`K_factory` 注入方式 M0 收口；
+3. **Burner 独立映像工程（新维护线，D3/D4/D5）**：新建独立 PlatformIO 构建环境，不链接 BLE 库/场景引擎；实现 1024B 大帧 framer、0x60~0x69 命令、非阻塞擦写状态机、即时读回与首个失败地址锁存、END/VERIFY CRC32；按 `BURNER_PROTOCOL.md` B.7 清单板测；`tests/board/test_flash_primer` 保留为板测样例、不进正式流程；
+4. **全链路 RGB 标定（挂钩 M1，D10）**：M0/M1 测试图目测定参 `LCD_MADCTL_*`/`LCD_RGB565_BYTE_SWAP`，以 NV3007 面板为准，上位机与 Flash 像素格式恒为 RGB、不设色序开关；
+5. **维护态保留不联调（挂钩 M4，D3）**：STORAGE 5.7 整库重灌状态机与内置维护画面仍按冻结规格实现，但一期上位机不发 `maintenance=1`、不触发该流程，M4 验收以固件单测/板测自行覆盖，全量刷新验收走 Burner 线。
+
+### 14.2 新增风险登记（接第 12 章续编）
+
+13. **8MiB 分钟级刷写耗时风险**：分钟级目标依赖 ≥921600 线速、128 次块擦与 8241 个停等事务的实测合计；USB CDC 为原生枚举时波特率是虚拟参数，真实瓶颈可能在 USB 轮询与页编程。阶段 E（Burner 真机联调）必须实测各档波特率、chip erase 秒数与 END 读回耗时并回填 BURNER_PROTOCOL B.2.1/B.5；不达标先升波特率档，滑动窗口留二期；
+14. **双映像烧录流程风险**：一期无运行时跳转，进出 Burner 全靠 ISP/WCH 人工烧录，维修流程依赖操作规范；USB VID/PID 与描述符未定（`TODO(M0)`），需保证主固件不枚举 CDC、接入串口即可判定 Burner 的探测前提成立；
+15. **跨端密码学一致性风险**：上位机为纯 TS 自研 AES-128/CMAC、固件走片内 AES 硬件，两套实现无共享库可依赖，只能靠公开向量＋派生已知答案向量对拍兜底；向量缺失或任一侧私改常量会导致现场握手失败，纳入双方 CI/板测必跑项；
+16. **浏览器平台收口风险**：正式上位机仅认证桌面版 Chrome（Web Bluetooth/Web Serial、安全上下文），Safari/iOS/移动端明确不支持；现场若用错浏览器无法刷机，需在产品交付说明与界面环境检测中显式拦截提示。
 

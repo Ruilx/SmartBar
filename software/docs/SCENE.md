@@ -7,11 +7,11 @@
 
 ### 6.1 容量与组织
 
-- `MAX_SCENES = 16`、`MAX_SPRITES = 64`（每场景关系槽位、即同屏挂载精灵上限）；场景编号统一为 `0..15`，每条场景记录另用 `scene_valid` 标记是否为有效场景；
+- `MAX_SCENES = 16`、`MAX_SPRITES = 64`（每场景关系槽位、即同屏挂载精灵上限）；场景编号统一为 `0..15`（产品 UI 可显示为场景 1~16，协议层始终 0 起），每条场景记录带两个**正交**判据：`scene_valid` 是**上位机明确给出的启用开关**（这个场景开不开、要不要参与切换），`rec_magic/rec_crc32` 是 **MCU 自己做的完整性自检**（数据有没有坏）。设备不盲信上位机的“可用”标记：`scene_valid` 决定“跳过还是尝试加载”，magic/CRC 决定“加载会不会失败”，二者结论不可互相替代；
 - 精灵按三节点组织，原则是“**无场景的精灵只是一堆数据，挂到场景才知道摆在哪、怎么动，进了内存才知道现在显示什么**”：本体定义 `sprite_def_t` 存精灵描述槽区（128B 定长槽，纯数据＋解码几何，不含播放/排版策略）、跨场景复用；场景实例 `scene_sprite_t` 存场景槽（摆放＋变换＋静态呈现/播放参数＋数据源绑定）；运行参数 `sprite_runtime_t` 驻 SRAM（见 6.2）；
 - 场景槽载荷约 3.0KiB：场景描述 `scene_desc_t` 32B + 关系表（`scene_sprite_t` 40B×64=2560B）+ palette 512B（IDX8 满载 256 色×RGB565 两字节）=3104B；16 个场景全部满载约 48.5KiB（49664B），SCENE 单槽 64KiB（65536B）仍余约 15.5KiB。精灵定义不占场景槽、占独立描述槽区，改本体走精灵区 RES 事务、改摆放/呈现走 zone=SCENE 整槽事务；
 - 场景槽在物理上是一段连续载荷，内部顺序为描述段、关系表段、palette 段。关系图里把“场景精灵配置”单画成一个框仅为版式所限（一个场景最多 64 个精灵、原框画不下），数据结构上它就是场景 struct 内嵌的定长成员数组 `scene_sprite_t sprites[64]`，**不是独立分区、也不是独立索引对象**；随场景槽连续落盘使 zone=SCENE 一次 A/B 事务即可原子提交全部三段，`scene_load()` 顺序读入。palette 每场景固定 512B（128 色只用前 256B），切换场景时载入 SRAM 常驻、至多 512B；
-- **槽内 16 条记录定长、寻址公式化**：场景编号统一为 `scene_id=0..15`，每条记录 3104B 首尾相接，第 `scene_id` 条用 `SCENE_RECORD_ADDR(活动槽基址, scene_id)` 直接定位，SWITCH 分片加载按该地址分段读、不必扫描全槽；记录头的 `scene_valid/rec_magic/rec_crc32` 共同判断单场景存在性与完整性（无效或空场景 `scene_valid=false/rec_magic=0xFFFF`→`ERR_NOT_FOUND`、有效记录 CRC 坏→`ERR_FLASH`）。**写入只走整槽 A/B**：上位机改任意一个场景，都把 16 条记录（改好的一条＋其余原样 15 条）拼成完整载荷写非活动槽、槽头 `seq+1` 带整槽 CRC，翻转后生效，旧槽留作回滚；NOR 只能按 4KiB 扇区擦除且 bit 仅能 1→0，不提供单场景就地擦写，写到一半掉线/掉电时非活动槽 CRC 不完整不会被挂载，活动槽始终完好；
+- **槽内 16 条记录定长、寻址公式化**：场景编号统一为 `scene_id=0..15`，每条记录 3104B 首尾相接，第 `scene_id` 条用 `SCENE_RECORD_ADDR(活动槽基址, scene_id)` 直接定位，SWITCH 分片加载按该地址分段读、不必扫描全槽；记录头按三态判定，区分“正常未启用”和“载入失败”两种不同结果：①**未启用/空**（`scene_valid=FALSE`，或擦除态 `rec_magic=0xFFFF`）是场景不开启的正常状态，SWITCH 回 `ERR_NOT_FOUND`、按键与默认场景选择静默跳过、不告警；②**启用但损坏**（`scene_valid=TRUE` 但 `rec_magic≠SCENE_REC_MAGIC` 或 `rec_crc32`/槽 CRC 校验失败）是错误状态，回 `ERR_FLASH`、不卸载/不修改旧场景挂载，只在其上叠显示内置“场景载入失败”全屏提示画面（`BUILTIN_ASSET_ID_SCENE_LOAD_FAIL`，源 `scene_invalid.png`），MCU 不因上位机标了 valid 就放行坏数据；提示画面在下一次成功的可加载场景切换或 `SCENE_REFRESH` 后退出，期间底层旧场景仍保持挂载；③**可加载**（`valid=TRUE` 且 magic 正确且 CRC 通过）才进入 `scene_load()`。**写入只走整槽 A/B**：上位机改任意一个场景，都把 16 条记录（改好的一条＋其余原样 15 条）拼成完整载荷写非活动槽、槽头 `seq+1` 带整槽 CRC，翻转后生效，旧槽留作回滚；NOR 只能按 4KiB 扇区擦除且 bit 仅能 1→0，不提供单场景就地擦写，写到一半掉线/掉电时非活动槽 CRC 不完整不会被挂载，活动槽始终完好；
 - IDX8/IDX4 调色板 index 0 恒为透明（`PALETTE_TRANSPARENT_INDEX`），美术出图保留 0 号。
 
 精灵类型：NULL=0（空槽）、TEXT=1、IMAGE=2、ANIM=3、GLYPH=4（即原 GLYPH_SEQ 通用字模序列容器）。节点① `sprite_def_t` 描述“精灵的数据是什么”——类型、像素格式/palette、显示宽高、数据块号与数据固有解码几何（动画单位图尺寸/帧数、glyph 格几何），128B 定长、packed、显式序列化，不含坐标、可见性与播放排版；节点② `scene_sprite_t` 描述“该精灵在本场景摆在哪、显不显、怎么变换、怎么动、绑哪个数据”，40B 定长，以 u16 `def_slot` 引用描述槽（`def_slot=0xFFFF` 表示空关系槽），`transform` 是 u8 可组合位域，承载旋转/镜像/反色（缩放保留位、一期不启用）。字段调整必须同步第 7 章与容量核算，不得在线路侧私加字段。
@@ -141,15 +141,16 @@ typedef struct __attribute__((packed)) {
             uint8_t  reserved_a[22];/* 6~27 */
         } anim;
         struct __attribute__((packed)) {
-            uint8_t  src;           /* 0：数据源 id，0=静态不绑定 */
-            uint8_t  ch;            /* 1：字段通道（见数据源注册表） */
+            uint8_t  src;           /* 0：数据源 id BIND_SRC_*，0=静态不绑定（枚举见 6.3） */
+            uint8_t  ch;            /* 1：字段通道，命名空间随 src（枚举见 6.3） */
             uint8_t  fmt_mode;      /* 2：GLYPH_FMT_RAW / NUMERIC */
-            uint8_t  decimals;      /* 3：定点小数位，0=整数 */
+            uint8_t  decimals;      /* 3：定点小数位，0=整数；与 reader 输出标度成套，见 6.3 */
             uint8_t  max_cells;     /* 4：容量格数，<=GLYPH_SEQ_MAX_CELLS(16) */
             uint8_t  reserved_g0;   /* 5 */
-            int32_t  range_min;     /* 6：量程下沿（4 对齐） */
-            int32_t  range_max;     /* 10：量程上沿 */
-            uint8_t  reserved_g[14];/* 14~27 */
+            int32_t  range_min;     /* 6：量程下沿（4 对齐），始终存 canonical 物理定点，与显示单位无关 */
+            int32_t  range_max;     /* 10：量程上沿，canonical 物理定点，切单位不改量程 */
+            uint8_t  proc_id;       /* 14：封闭处理枚举 PROC_*，仅 NUMERIC 生效，RAW/TEXT 须为 0 */
+            uint8_t  reserved_g[13];/* 15~27：写 0 */
         } glyph;
         uint8_t raw[28];            /* IMAGE 视图，写 0 */
     } present;
@@ -227,7 +228,7 @@ RAM 左侧的“精灵运行参数”表达的是节点③ **Value**：当前场
 - 反色与透明：IDX8/IDX4 先查 palette 得 RGB565 再取反，RGB565 直接取反；透明像素（colorkey，IDX 模式 index0）一律跳过、不参与取反，避免透明轮廓被填色；
 - 资源代价：flip/180/invert 只改读取步进或输出运算、开销可忽略；90/270 源按列非连续读，借助 NOR 随机读与既有 1KiB 图元行缓冲流式完成，**不新增常驻 RAM、不开帧缓冲**。transform 属 Flash 静态配置、随场景 A/B 事务改，不进 `sprite_runtime_t`，也没有运行时单字段改写命令。
 
-场景内永久固定、无条件显示的图（单位“℃/%RH”、标签、Logo、固定文案等）用独立 IMAGE 精灵静态摆放，不进 GLYPH 控件。负号、小数点与“过低/过高”是随实时值条件出现的内容，而 HIDDEN 是 Flash 静态配置位、运行时值不得改它，故这些条件内容不做成需要运行时显隐的独立 IMAGE：负号/小数点由 NUMERIC formatter 作为格 10/11 插入同一序列，越界提示走下述 over 占位路径，避免引入运行时精灵显隐机制破坏 config/value 分离。
+场景内永久固定、无条件显示的图（标签、Logo、固定文案、恒定的 %RH 等不变美术元素）用独立 IMAGE 精灵静态摆放，不进 GLYPH 控件。温度单位“℃/℉”需要随全局 `temp_unit` 切换、不是永久固定图，统一用绑 `(BIND_SRC_SYS, CH_SYS_TEMP_UNIT)` 的 RAW GLYPH 实现（见 6.3），不做成运行时显隐的两个 IMAGE。负号、小数点与“过低/过高”是随实时值条件出现的内容，而 HIDDEN 是 Flash 静态配置位、运行时值不得改它，故这些条件内容不做成需要运行时显隐的独立 IMAGE：负号/小数点由 NUMERIC formatter 作为格 10/11 插入同一序列，越界提示走下述 over 占位路径，避免引入运行时精灵显隐机制破坏 config/value 分离。
 
 越界（over）判定、容量层与几何层两层裁剪的完整规则统一收口在 6.3，本处不再重复。
 
@@ -266,9 +267,59 @@ GLYPH 是无语义的定宽字模容器：绑定一张单行 glyph sheet，渲�
 
 **数据源绑定（设备事件如何驱动控件）**
 
-- 固件内置一张编译期静态“数据源注册表”，每项为 `(src, ch, reader)`：`src` 选 RTC/AHT30/VEML6040/SYS 等设备，`ch` 选该设备的字段（如 AHT30 的温度、湿度，RTC 的时、分）；`src=0` 表示静态控件、不绑定；
-- 所有 reader 采用统一签名、输出 int32 定点值：CH582F 无 FPU，业务层禁用浮点，例如温度以 0.1℃ 为最小单位；绑定层只做“取值＋格式化”，真正的物理换算归各设备驱动，reader 内不做任何渲染；
-- 绑定关系存在场景 `present.glyph` 的 `src/ch/fmt_mode/decimals/range_min/range_max/max_cells`；采集任务周期性读数后投 `SOURCE_READY` 事件，事件处理凭一张“数据源→脏控件槽位”的 SRAM 反向索引（容量 ≤`MAX_SPRITES`=64 项）找出受影响槽位，调 reader 取值 → 按量程钳制/判 over → 跑与 SET_VALUE 完全相同的 NUMERIC formatter 生成 `seq[]` → 置 DIRTY；
+数据源 `src/ch` 在编码前冻结为下列数值枚举（新增独立头 `binding_source.h`，场景与 reader 共用），不再使用“温度/湿度”等自然语言，保证场景 `present.glyph.src/ch` 可稳定编解码：
+
+```c
+/* src 一级枚举（场景绑定域），5..255 预留，非法值场景加载即 ERR_BAD_ARG */
+#define BIND_SRC_NONE      0u   /* 静态不绑定：数值只能由线路 SET_VALUE 喂、无物理单位 */
+#define BIND_SRC_RTC       1u
+#define BIND_SRC_AHT30     2u
+#define BIND_SRC_VEML6040  3u
+#define BIND_SRC_SYS       4u
+
+/* ch 是各 src 下的独立命名空间（不全局唯一）；所有 reader 统一签名输出 int32 定点 */
+/* RTC：0 SECOND / 1 MINUTE / 2 HOUR / 3 DAY / 4 MONTH / 5 YEAR，未列通道预留 */
+#define CH_RTC_SECOND 0u
+#define CH_RTC_MINUTE 1u
+#define CH_RTC_HOUR   2u
+#define CH_RTC_DAY    3u
+#define CH_RTC_MONTH  4u
+#define CH_RTC_YEAR   5u
+/* AHT30：canonical 定点，温度有符号、湿度非负 */
+#define CH_AHT_TEMP   0u   /* int32，单位 0.01℃（centi，有符号） */
+#define CH_AHT_HUM    1u   /* int32，单位 0.01%RH（centi，非负） */
+/* VEML6040：u16 原始计数透传、无量纲不换算（lux/色温归上位机） */
+#define CH_VEML_RED   0u
+#define CH_VEML_GREEN 1u
+#define CH_VEML_BLUE  2u
+#define CH_VEML_CLEAR 3u
+/* SYS：仅 RAW 模式，reader 返回当前单位符号所在 glyph 格号，不经 NUMERIC formatter */
+#define CH_SYS_TEMP_UNIT 0u
+
+/* 全局温度单位，落 sys_config.temp_unit（偏移 84） */
+#define TEMP_UNIT_C    0u    /* 摄氏，出厂默认 */
+#define TEMP_UNIT_F    1u    /* 华氏 */
+
+/* NUMERIC 封闭处理枚举 proc_id（present.glyph 偏移 14）：只能在下列常量间选择，
+   固件 switch 调片内固定 C 函数；4..255 加载即 ERR_BAD_ARG。不接受公式/表达式/
+   自定义函数——没有微码或虚拟机，新增能力只能靠新版固件增加枚举常量 */
+#define PROC_IDENTITY   0u   /* 直通（默认） */
+#define PROC_HOUR_TO_12 1u   /* RTC 小时 0..23 -> 1..12（AM/PM 由相邻独立控件显） */
+#define PROC_DIGIT_ONES 2u   /* 取个位 abs(v)%10（翻页钟单格） */
+#define PROC_DIGIT_TENS 3u   /* 取十位 (abs(v)/10)%10 */
+
+/* 全程整数、无 FPU；显示量化只做一次、向零截断（C 整数除法即向零），禁止分步级联截断 */
+#define F_DECI_FROM_C_CENTI(c)   (((c) * 18 + 32000) / 100)  /* centi-℃ 一次换算到 0.1°F */
+```
+
+- 固件内置一张编译期静态“数据源注册表”，每项为 `(src, ch, reader)` 三元组，`src/ch` 一律取上述冻结枚举；`src=BIND_SRC_NONE(0)` 为静态控件、不绑源。**线路侧传感器命令 id（`SENSOR_ID_AHT30=1/VEML6040=2`）属 DEV 命令域，与本绑定域 `BIND_SRC_*` 是两套独立编号、刻意不保证数值相等**，二者经驱动/注册表映射，代码中严禁假设两套 id 相等或互相 cast；
+- reader 统一签名输出 int32 定点、reader 内不做任何渲染；**内部 canonical 全程保留传感器原生 centi 精度**：AHT 温度 0.01℃（有符号）、湿度 0.01%RH（非负），VEML 为无量纲原始计数。`range_min/range_max` 存 canonical 物理定点、over 判定也在 canonical 上、单位换算之前完成，因此切换摄氏/华氏只改变显示，**不改物理量程、不重判 over**；
+- 显示量化与单位（业务层禁浮点）：温度由全局 `temp_unit` 与控件 `decimals` 共同决定，**只在最后一步量化一次、向零截断、不级联**——摄氏 decimals=2 直通 centi、=1 为 `centi/10`、=0 为 `centi/100`；华氏由 `F_DECI_FROM_C_CENTI()` 直接从 centi 一次换算到 0.1°F（decimals=1 直通、=0 再 `/10`），华氏 decimals=2 一期不支持、场景加载回 `ERR_BAD_ARG`；湿度无华氏，decimals 0/1/2 同摄氏除法。定点示例：centi=2516（25.16℃）摄氏 dec1 截断为 251（25.1℃），华氏 `(2516*18+32000)/100=772`（77.2°F）；
+- 字段分工互不重叠：摄氏/华氏换算唯一归全局 `temp_unit`（保证整屏一致与单位精灵联动），小数位数唯一归 `decimals`，量程/over 唯一归 `range_min/max`，`proc_id` 只承载它们表达不了的离散显示变换（12 小时制、取个位/十位）；`proc_id≠0` 仅对 NUMERIC 合法，RAW/TEXT 控件携带非 0 或出现未知 proc id 一律 `ERR_BAD_ARG`，不存在“下发公式自行换算”的路径；
+- 绑定关系存在场景 `present.glyph` 的 `src/ch/fmt_mode/decimals/range_min/range_max/max_cells/proc_id`；采集任务周期性读数后投 `SOURCE_READY` 事件，事件处理凭一张“数据源→脏控件槽位”的 SRAM 反向索引（容量 ≤`MAX_SPRITES`=64 项）找出受影响槽位。NUMERIC 完整处理管线固定为：**源级固定清洗 → 取 canonical centi 缓存/STALE → 对照 range 钳制判 over → 按 `temp_unit` 单位换算 → 按 `decimals` 截断量化 → `proc_id` 离散变换 → NUMERIC formatter 拆格生成 `seq[]` → 置 DIRTY**，本地 reader 与线路 SET_VALUE 共用同一管线末端 formatter；
+- **源级数据清洗是编译期固定 C 函数，用户不可选、不可下发**，挂在物理源侧、同源多个控件共享一份结果：①`keep_last_on_fault`——I2C 失败/状态异常时保留上一 VALID 值并置 STALE，绝不用坏值覆盖；②`clamp_canonical`——按 range 钳制并标 over；③`moving_avg_k`——滑动平均，窗口仅由编译期宏 `SAMPLE_AVG_WINDOW` 决定（具体 K 标 `TODO(M1)` 实测，K=1 即直通）。清洗函数全部编译进 CH582F 片内 Code Flash，注册表 reader 是 `const` 函数指针、编译期固化、只指向片内函数；**W25Q64 只存数据、永不被取指，不存函数/脚本/字节码，不做微码/虚拟机/表达式引擎，也不存在指向可写资源区的函数指针**；将来即便开放“选哪种处理”，也只是增加整数枚举在固定 `switch` 分支间选择，绝非可下发逻辑；
+- **单位符号控件**：℃/℉ 用一个 RAW GLYPH 控件绑 `(BIND_SRC_SYS, CH_SYS_TEMP_UNIT)`，reader 按当前 `temp_unit` 返回单位符号对应的 glyph 格号（字形既可是美术图，也可是普通字库里的“℃/℉”字符格），`max_cells=1`、`proc_id` 必须 0；单位变化经同一反向索引置脏换格，**不运行时改 static TEXT、不靠运行时显隐**。该 glyph 是独立普通资源、由上位机在素材/场景中保证供给，固件不冻结强制保留格段、也不做资源写入拦截；
+- **glyph 资源缺失的降级**：渲染期 RAW 控件引用的 glyph 资源不存在、格号超出描述槽 `frame_count` 或数据损坏时，该控件**静默跳过、框内留空不 blit**、不影响其他控件，同时输出一条 `LOG_WARN` 串口诊断（记录 sprite_id、期望格号、所绑 sheet 的 def_slot 与越界原因，日志级别编译期可关、量产可静默）；此情形**不发 F4**——F4 仅用于 TEXT 走规范字库缺字（可在线补字），RAW glyph 属整资源、由上位机重灌保证、无单字补事务；
 - 一期只支持单值绑定：一个控件绑一个 `(src,ch)`；`HH:MM` 这类组合用时、分两个控件分别绑定，中间放静态冒号（TEXT 或 IMAGE），不做模板字符串拼接；
 - 容错：`src/ch` 在注册表中不存在，场景加载即回 `ERR_BAD_ARG`；reader 读数失败绝不写入坏值，按数据源缓存状态区分“首次失败”与“运行中失败”。线路侧 EMPTY/BUSY/VALID 三态枚举保持不变（见 PROTOCOL 3.4.5），**STALE 仅是 SRAM 缓存内部位、不新增线路状态**：
   - EMPTY（从未成功、无旧值）：reader 失败回 `ERR_NOT_READY`，控件显“--”；
@@ -277,12 +328,17 @@ GLYPH 是无语义的定宽字模容器：绑定一张单行 glyph sheet，渲�
   - 恢复：失败后首个成功采样先更新缓存、状态由 STALE 回 VALID，随即投 `SOURCE_READY` 经反向索引对受影响槽位置脏，formatter 用新值刷新 seq；
   - BUSY 是测量中瞬态，不改变上述缓存值；
 - 绑定全程只改 SRAM 运行态、不产生任何 Flash 写；反向索引在 `scene_load()` 时按各控件 present 重建，占用计入第 8 章 SRAM 杂项预算。
+- **更新通知链路（采样调度、内部事件与渲染时序统一定义在 RUNTIME 9.3）**：周期采样或 SENSOR_REFRESH 完成后只刷新 SRAM 缓存并投一个内部 `SOURCE_READY`（不是线路 F3 推送，F3 一期不启用），主循环凭反向索引把该源一次扇出到所有绑定控件；控件侧补三条口径：①一个源可扇出多个控件、当前场景无控件绑定该源时只更新缓存不置脏；②**控件级去重**——formatter 产出的新 `seq[]`/over 状态与运行态现值逐格相同则不置 `DIRTY`、不重绘，仅序列或状态变化才置脏，去重以控件为单位（各控件 `decimals/range` 不同）；③`scene_load()` 重建后对已 VALID 的缓存立即灌值置脏、EMPTY 先显“--”等下一次 `SOURCE_READY`，切换/刷新不强制触发物理采样。本地 `SOURCE_READY` 与线路 SET_VALUE 共用同一 formatter，仅本地路径做去重、线路命令受理即置脏。
 
 ### 6.3.1 静态 TEXT 渲染（一期固定文案）
 
-- **一期范围**：实现静态 TEXT，文本固定存放在场景实例 `present.text`（定长 `text[23]`＋首字节 `text_len` 长度法、落 Flash），描述槽 `sprite_def_t` 仅存 `font_index`；它不绑数据源、运行期不改串，因此**不需要 SRAM 字符串暂存缓冲**。需要运行时写串、动态 UTF-8 实时排版与暂存缓冲的是二期动态 TEXT（见第 13 章），本期不实现。
+- **Flash 只存 default、运行改 RAM（config/value 分离不变）**：场景实例 `present.text`（定长 `text[23]`＋首字节 `text_len` 长度法、落 Flash）存的是该 TEXT 的**默认串**，描述槽 `sprite_def_t` 仅存 `font_index`；`scene_sprite_t` **不增加任何“动态”标志位、40B 结构不变**。TEXT 默认即静态控件：未被运行时改写时零 SRAM 开销，渲染直接从 Flash 取 default 串；
+- **受限动态 TEXT（一期实现“整串替换”，不是模板引擎）**：固件在 SRAM 开一组编译期静态稀疏影子：槽体 `dyn_text_slot_t { uint8_t len; uint8_t buf[23]; }`（24B/槽）×`DYNAMIC_TEXT_MAX=4`=96B，另配一张并行属主表 `uint8_t dyn_owner[4]`（4B，逐槽记录归属 sprite_id，哨兵 `DYNAMIC_TEXT_NO_OWNER=0xFF` 表空闲），合计 **100B**、静态分配不 malloc。某个 TEXT 收到线路整串替换命令 `CMD_SCENE_SET_TEXT(0x24)` 时，先在属主表做 O(4) 线性查找：已持有槽则复用该槽整体覆盖、不另领，否则领首个 0xFF 空槽登记属主后拷入新串；一个 sprite_id 至多绑定一个槽，不存在本地源改串路径，从未被 SET_TEXT 改写的 TEXT 永不占池。渲染时按 sprite_id 查属主表，命中影子槽取 RAM 串、否则取 Flash default，两条来源复用同一套 UTF-8 解码与横排 blit；
+- 整串替换只写 SRAM 影子＋置 DIRTY、**零 Flash 写**；载荷沿用 `text_len≤23` 字节硬校验与“不得切断多字节 UTF-8 码点”规则，超长或编码非法回 `ERR_BAD_ARG`、不静默截断；池满判定按**不同属主数**——4 个槽已被 4 个不同 sprite_id 占满且新 id 不在属主表中时回 `ERR_NO_SPACE`，对同一已占用 sprite_id 重复下发只覆盖原槽、不另计槽也不报错；`text_len=0` 把该 id 的属主位清回 0xFF 释放槽位（对未持有槽的 id 幂等成功）；SWITCH/REFRESH 的 `scene_load()` 把 `dyn_owner` 整表重置 0xFF、回收全部影子槽，TEXT 回落 Flash default；
+- 编码全线统一 **UTF-8**、不引入 UTF-16 或 8/16 混编：码点计算直接复用 font 层现成的 UTF-8 逐码点解码（再二分查规范区定长字模），协议/落盘/字库寻址键均为 UTF-8/Unicode，不新增第二套编码；
+- **边界**：一期动态 TEXT 仅支持“整串替换”，不做模板插值、多值拼接、运行时换行或变长内存分配；温湿度/时钟等**实时数字仍走 NUMERIC GLYPH**（定宽不推移、自带 over/STALE/formatter），动态 TEXT 主要承接“在线/离线/中文状态”这类短字符串；TEXT 的 RAM 值唯一来自 `CMD_SCENE_SET_TEXT` 整串替换，不绑任何本地数据源、也无本地源改串，“温度：”等前缀与“℃/℉”单位始终是静态 TEXT 与 RAW GLYPH、绝不靠动态 TEXT 拼接。更长缓冲、模板串与完整实时排版仍列第 13 章二期。
 - **渲染流程**：`scene_load()` 后渲染器按 `text_len` 从 Flash 取定长串 → 逐字节/逐码点 UTF-8 解码 → 规范区定长记录二分查 16px 1bpp 字模（缺字扩展区分页查找）→ 按 `present.text_color/bg_color` 上色 → 从实例 `x/y` 左上角单向横排逐字 blit，字宽固定、复用图元缓存 284B 行带，不开帧缓冲或字符串缓冲；遇缺字投 F4 事件、该格留空并继续后续字，不阻塞整串。
-- 不做换行、运行时排版与对齐，与 GLYPH 一样固定左上角起绘；几何裁剪与 transform 统一适用 6.3 第二层规则。标签、Logo、单位等已成美术位图的固定元素仍优先用独立 IMAGE 精灵（见 6.3），TEXT 用于希望走字库复用、便于改文案的短标签。
+- 不做换行、运行时排版与对齐，与 GLYPH 一样固定左上角起绘；几何裁剪与 transform 统一适用 6.3 第二层规则。标签、Logo、恒定图符等已成美术位图的固定元素仍优先用独立 IMAGE 精灵（见 6.3；随单位切换的 ℃/℉ 除外、走 RAW GLYPH），TEXT 用于希望走字库复用、便于改文案的短标签。
 - **长度按字节硬校验（全汉字最多 7 个）**：`text_len` 记的是 UTF-8 **字节数**而非字数，定长上限 `text[23]` 即 23B；ASCII 每字符 1B、最多 23 个，常见汉字 UTF-8 每字 3B、全汉字最多 `floor(23/3)=7` 个（占 21B，余 2B 放不下第 8 个汉字），中英混排按字节累计且不得切断多字节序列。场景加载/提交时 `text_len>23`、或末尾出现被截断的不完整 UTF-8 码点，一律回 `ERR_BAD_ARG`、不静默截断；上位机编辑侧按字节（不是按字数）预警“全汉字 ≤7 / ASCII ≤23”。
 
 ### 6.4 系统配置
@@ -304,7 +360,8 @@ GLYPH 是无语义的定宽字模容器：绑定一张单行 glyph sheet，渲�
 | 44 | 4 | `sleep_schedule[4]` | 熄屏起止 4×u8：`off_h/off_m/on_h/on_m`，二期启用、**一期写入必须全 0**（非 0 整包 BAD_ARG），范围校验待二期放开 |
 | 48 | 4 | `brightness_plan[4]` | 时段亮度档位，二期启用、**一期写入必须全 0**（同上，占位保留不实现） |
 | 52 | 32 | `alarms[4]` | 4 组闹钟，每组 `alarm_t` 8B，结构见下、功能二期 |
-| 84 | 16 | `reserved[16]` | 保留字段，写入须全 0、加载忽略，未来 DST/调度扩展在此安排 |
+| 84 | 1 | `temp_unit` u8 | 全局温度单位 `TEMP_UNIT_C=0`（出厂默认）/`TEMP_UNIT_F=1`，仅两值合法、余值整包 BAD_ARG；决定温度 reader 显示换算与单位 RAW 精灵格号，切换不重采样、只从 SRAM 缓存重算（管线见 6.3、扇出时序见 RUNTIME 9.4） |
+| 85 | 15 | `reserved[15]` | 保留字段，写入须全 0、加载忽略，未来 DST/调度扩展在此安排（原 reserved[16] 划出首字节给 temp_unit，100B 总长不变） |
 
 `alarm_t` 为 8B 定长（4 组共 32B，落在偏移 52..83），位掩码风格、通道与重复均可组合，保留位写入须 0：
 
@@ -361,9 +418,10 @@ typedef struct __attribute__((packed)) {
 
 - `device_name[16]`：必须是合法 UTF-8 字节序列、有效字符后以 0 填充；不得含被截断的多字节码点，也不允许中间出现 `0x00` 后再跟非 0 字节（填充 0 只能连续出现在末尾）；设备不做大小写/语种归一，只校验编码合法性；
 - `timezone_config[4]`：取值范围与 `CMD_TZ_SET` 完全一致——基准偏移 `[-48,+56]`、DST 偏移 `[0,+8]`（单位 15 分钟、允许半小时/45 分非整点、不做整点对齐）、`dst_enabled/dst_active` 仅 0/1；固件不校验 IANA 时区组合真实性，由上位机负责；
-- 二期字段 `sleep_schedule[4]`、`brightness_plan[4]` 一期必须全 0，`reserved[16]` 与 `alarm_t` 各保留位同样必须写 0，任一非 0 整包拒绝（二期启用时才放开对应范围校验，避免提前固化未实现语义）；
+- 二期字段 `sleep_schedule[4]`、`brightness_plan[4]` 一期必须全 0，`reserved[15]`（偏移 85..99）与 `alarm_t` 各保留位同样必须写 0，任一非 0 整包拒绝（二期启用时才放开对应范围校验，避免提前固化未实现语义）；
+- `temp_unit` 仅接受 `TEMP_UNIT_C=0`/`TEMP_UNIT_F=1`，取其他值整包 `ERR_BAD_ARG`、不回落默认；合法切换随 CFG A/B 提交成功后生效，**不触发物理采样**，仅从现有 SRAM 传感器缓存重算并扇出刷新（见 RUNTIME 9.4）；
 - `maintenance` 仅接受 0/1（其他值 BAD_ARG，普通配置提交应为 0）；`buzzer_default` 仅 bit7 可取 0/1、bit6..0 必须 0；`sched_flags` 一期合法值仅 `0x00`（bit0..2 调度位随二期才放开、bit3..7 恒保留），非 0 整包拒绝；`sensor_sample_period_sec` 仅接受 1~60，越界整包拒绝、不回落默认；
-- `default_scene_id` 取 0..15；该号不存在或 scene_valid=false 时，启动后从该编号开始按 0..15 环形递增选择首个有效场景，不回退到非法场景号；`backlight` 取 0~255；密钥段必须全 0（改密只走 CHANGE_KEY）。所有字段通过后才随 CFG A/B 槽整体提交，不做单字段在线写。
+- `default_scene_id` 取 0..15；启动后从该编号开始按 0..15 环形递增选择首个**可加载**场景（须 `scene_valid=TRUE` 且 magic/CRC 完整），不回退到非法场景号：未启用/空记录静默跳过，名义启用但损坏的记录同样跳过并记“场景载入失败”告警；若环扫一整圈没有任何可加载场景，则不黑屏、不卡死，统一进入内置维护画面 `BUILTIN_ASSET_ID_MAINTENANCE`（内置资产口径见 STORAGE 5.1.1、与整库重灌维护态的区别见 STORAGE 5.7）等待 USB/BLE 重新下发场景，纯空库不报 ALARM、含损坏记录才报 `ALARM_FLASH_FAULT`；`backlight` 取 0~255；密钥段必须全 0（改密只走 CHANGE_KEY）。所有字段通过后才随 CFG A/B 槽整体提交，不做单字段在线写。
 
 ### 6.5 动画时基与跳帧
 
@@ -381,4 +439,10 @@ typedef struct __attribute__((packed)) {
 - NV3007 初始化与 GRAM 映射封在 BSP：142×428 为非标准分辨率，CASET/RASET 开窗的 GRAM 行列偏移、MADCTL 扫描方向（MV/MX/MY、RGB/BGR 序）、RGB565 在 SPI 上的高低字节顺序均可能需要调整，以屏厂初始化代码和实测为准，用 `LCD_GRAM_OFFSET_X/Y`、`LCD_MADCTL_*`、`LCD_RGB565_BYTE_SWAP` 等宏占位、标 `TODO(M0/M1)`；应用与场景层永远只使用逻辑坐标 142×428 与原生 RGB565，地址映射、字节交换、命令序列一律不下沉到上层。屏无读回，初始化结果不可读确认，失败仅置 `LCD_INIT_FAILED` 降级状态并禁用显示业务、不阻塞 BLE/USB 等其他功能，点亮正确性靠 M0/M1 测试图目视验收；
 - 两条写屏路径的关系：DISP（0x10）是绕过场景引擎的裸矩形直推，供工厂测试/调试或上位机全屏自渲染；场景正常运行期以本地合成为准。固件对混用 DISP 不新增拒绝错误码、照写且“最后写者可见”，但**不为直推矩形建脏区、不持久化**，下一次 SCENE_REFRESH 或该区域精灵脏矩形重绘时即被场景背景与精灵覆盖；一期上位机约定在挂载场景后不再发 DISP，避免预期外覆盖。
 - 撕裂与首屏：本板未接 TE（tearing-effect）反馈线，一期不做硬件 TE 同步，依靠小脏矩形＋25fps 节流＋整行带顺序写把撕裂限制在局部，全屏级更新本就只有约 16fps、整幅刷新可见属可接受，TE 同步列入二期硬件评估；冷启动时背光在 NV3007 初始化与默认场景首帧构建完成前保持熄灭，避免白屏/花屏，SWITCH 分片加载期间维持旧画面，新场景挂载与运行态就绪、首帧整帧推送后再可见，保证半帧不上屏。
+
+> **更改记录（2026-12-23，配合 host-app 上位机决策 D10）：全链路颜色顺序统一 RGB，取消一切色序开关**
+>
+> - 上位机像素编辑、Flash 像素格式（RGB565/IDX 调色板）、协议载荷与 NV3007 SPI 上线序全链路统一按 **RGB** 语义处理，系统中只允许存在一个表达颜色位序的锁定事实，不新增任何“RGB/BGR 切换”“字节序交换”配置项或协议字段；
+> - 本节第三点中 `LCD_MADCTL_*`（RGB/BGR 位）、`LCD_RGB565_BYTE_SWAP`（SPI 高低字节）仍作为 M0/M1 目视标定占位宏保留，但它们是**面板适配参数而非可选项**：标定完成后取定常量值，错误只允许在出错那一层修正（“谁错改谁”），上位机与场景/存储层永远只产出逻辑 RGB565，不得为迁就面板而在上层加交换分支；
+> - 上位机侧以同一锁定常量约束 PNG 导入、预览与 bin 打包，M0 点亮测试图（红/绿/蓝/白纯色）作为跨端共同验收向量；若面板实测呈 BGR，只改 BSP 宏与初始化序列，不改协议、镜像格式与主机代码。
 

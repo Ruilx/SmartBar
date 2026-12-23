@@ -16,6 +16,7 @@ SmartBar 是一块零售价约 30 元的桌面长条屏监控终端：CH582F 主
 | [docs/SCENE.md](./docs/SCENE.md) | 第 6 章：精灵三节点、数据源绑定、静态 TEXT、系统配置与闹钟、动画时基、NV3007 与单 SPI |
 | [docs/RUNTIME.md](./docs/RUNTIME.md) | 第 7~9 章：核心数据结构清单、SRAM 预算、事件队列与按键 |
 | [docs/PLAN_RISK.md](./docs/PLAN_RISK.md) | 第 10~13 章：里程碑验收、M0 板级核实清单、风险登记、二期项 |
+| [docs/BURNER_PROTOCOL.md](./docs/BURNER_PROTOCOL.md) | 独立分册 B：Burner 维护固件 USB CDC 串口协议（0x6x 命令、1024B 大帧、8MiB 整片刷写），与主固件互斥映像 |
 | [HARDWARE_LOG.md](./HARDWARE_LOG.md) | 板级 bring-up 实测、设计/物料变更与 V1.2 回板待办 |
 | [AGENTS.md](./AGENTS.md) | 人机协作编码规约与单测约束，写代码前必读 |
 
@@ -27,7 +28,7 @@ software/
 ├── PROJECT.md       # 固件规格总纲（第 1~2 章＋全局铁律＋文档地图）
 ├── AGENTS.md        # 编码规约，写代码前必读
 ├── HARDWARE_LOG.md  # 硬件板级实测与变更日志
-├── docs/            # 规格分册：PROTOCOL / STORAGE / SCENE / RUNTIME / PLAN_RISK
+├── docs/            # 规格分册：PROTOCOL / STORAGE / SCENE / RUNTIME / PLAN_RISK / BURNER_PROTOCOL
 ├── tests/           # 板级外设独立点测工程
 └── src/             # 源码占位，PlatformIO 初始化后按分层落地
 ```
@@ -60,6 +61,54 @@ pio run -t upload
 pio device monitor
 ```
 
+默认固件环境为 `genericCH582F-firmware`；不指定 `-e` 时直接编译和下载 SmartBar 主程序：
+
+```bash
+pio run
+pio run -t upload
+```
+
+当前主程序下载后会先初始化 NV3007，依次短暂显示红、绿、蓝、白，
+随后保持蓝色并开启背光，作为主固件尚未接入完整场景前的可见启动验证。
+
+## 当前 USB 主线能力
+
+- USB CDC 作为串口传输通道接入统一 transport。
+- 支持逻辑帧 PING、CAP 和 DISP_RECT。
+- PING 返回 F0 ACK。
+- CAP 返回产品版本、能力位和数据区余量。
+- DISP_RECT 接受合法 RGB565 子矩形并直接写 NV3007。
+
+## USB CDC 上位机验证工具
+
+串口助手通常只发文本，不能直接发送二进制逻辑帧。使用仓库工具构造协议帧：
+
+```powershell
+Set-Location software
+..\.venv\Scripts\python.exe tools\smartbar_serial.py COM4 ping
+..\.venv\Scripts\python.exe tools\smartbar_serial.py COM4 cap
+..\.venv\Scripts\python.exe tools\smartbar_serial.py COM4 disp 10 20 2 1 red
+```
+
+场景运行态命令（当前只入 SRAM、不落 W25Q64）：
+
+```powershell
+..\.venv\Scripts\python.exe tools\smartbar_serial.py COM4 scene-switch 0
+..\.venv\Scripts\python.exe tools\smartbar_serial.py COM4 scene-refresh
+..\.venv\Scripts\python.exe tools\smartbar_serial.py COM4 set-value 0 25
+..\.venv\Scripts\python.exe tools\smartbar_serial.py COM4 set-glyphs 1 1 2 3
+..\.venv\Scripts\python.exe tools\smartbar_serial.py COM4 set-text 2 Online
+```
+
+工具会发送 `SOF+CMD+LEN+SEQ+Payload+CRC16`，再读取并解析设备的 F0/F1 ACK。
+
+板级外设点测仍使用各自环境，例如：
+
+```bash
+pio run -e genericCH582F-test-lcd
+pio run -e genericCH582F-test-lcd -t upload
+```
+
 M0 验收标准：工程可下载运行，时钟初始化完成，串口稳定打印；并跑通平台自带 `ble-usb-cdc-ch58x` 示例确认 BLE 与 USB CDC 组合可用。
 
 传输协议采用“逻辑帧独立于物理通道”的方式：USB CDC 的字节流和 BLE 的通知/写请求都在 BSP transport 层接入，core protocol 只处理统一的逻辑帧；逻辑帧最大 payload 为 240B，但完整逻辑帧可跨多个 BLE 或 USB 传输包。BLE MTU、最小载荷和分片阈值必须经 M0 板级实测后回填，USB 不假定固定包边界。
@@ -90,3 +139,10 @@ AHT30、W25Q64、蜂鸣器、WS2812 和 NV3007 LCD 测试固件，不依赖尚�
 
 CH582F 采用 32MHz 外置晶振作为 HSE 时钟源；测试工程以 PLL 切到 60MHz 系统主频运行，
 因此固件中的 `FREQ_SYS=60000000` 是实际系统主频，不是外置晶振频率。
+
+## 更改记录
+
+- **2026-12-23，上位机联动（D1~D10）**：
+  1. 新增独立分册 [docs/BURNER_PROTOCOL.md](./docs/BURNER_PROTOCOL.md)：Burner 维护固件与主固件为互斥独立映像，仅 Burner 枚举 USB CDC 串口、承担 8MiB 整片刷写；主固件一期对外业务通道收口为 BLE，不枚举刷机串口、不做全量刷新，`CAP_FLAG_USB` 一期不置位。上文“当前 USB 主线能力”“USB CDC 上位机验证工具”等小节描述的是板级点测现状与 Python 死样例，保留作为历史实测记录，不代表主固件一期正式通道；
+  2. PROTOCOL 追加 GET_UID（SYS 0x04）白名单命令、GATT UUID 冻结属性表与 UID→默认密钥的 AES-128-CMAC 派生公式，详见 PROTOCOL 各段段末更改记录；
+  3. 全链路颜色顺序统一为 RGB（D10），以 NV3007 面板实测为准、不设字节序开关，详见 SCENE 6.6 段末更改记录。

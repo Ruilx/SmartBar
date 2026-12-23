@@ -12,6 +12,7 @@
 | `docs/SCENE.md` | 第 6 章 | 精灵三节点、数据源绑定与 STALE、静态 TEXT、系统配置与闹钟（含 WS2812 同步闪烁）、动画时基、NV3007 与单 SPI |
 | `docs/RUNTIME.md` | 第 7~9 章 | 核心数据结构清单、32KiB SRAM 预算、事件队列与 PB22 按键 |
 | `docs/PLAN_RISK.md` | 第 10~13 章 | 里程碑与验收、M0 板级核实清单、风险登记、二期暂不实现项 |
+| `docs/BURNER_PROTOCOL.md` | 独立分册 B（不占全局章节号） | Burner 维护固件 USB CDC 串口协议：互斥映像、0x6x 命令、1024B 大帧、8MiB 整片刷写与 CRC 收口（2026-12-23 新增） |
 | `HARDWARE_LOG.md` | — | 硬件板级 bring-up 实测、设计/物料变更与回板待办（V1.0/V1.2） |
 | `AGENTS.md` | — | 编码规约与单测约束（给人也给编码代理） |
 
@@ -31,7 +32,7 @@
 | VEML6040 | 颜色传感器 | I2C 地址 0x10 |
 | WS2812 | 氛围灯 | 8 颗，74HCT1G125 电平转换加 33Ω，TMR1 + DMA 驱动，注意要将32Khz功能切换为普通IO才能正常使用 |
 | 蜂鸣器 / 背光 | 提示与照明 | AO3400 驱动，蜂鸣器 1N5819 续流，注意要将32Khz功能切换为普通IO才能正常使用|
-| PB22 | 唯一按键 | 单键，支持单击、双击、普通长按、开关机长按 |
+| PB22 | 唯一按键 | 单键，支持单击、双击与运行态普通长按（长按事件保留、具体功能另行冻结，不与开机擦除流程和硬件 ISP 混用）；不承担开关机 |
 | HT4928S | 电源相关 | 具体功能以硬件原理图为准 |
 
 I2C 工作在 100kHz、4.7kΩ 上拉。GPIO 共 20 个且已全部用完，不预留按键阵列与多键。
@@ -91,7 +92,7 @@ firmware/
 1. 时钟与内部 DC-DC 初始化，外设按点亮顺序逐一就绪；
 2. 读取 Flash 资源索引表，按魔印、序号、CRC 选出有效副本；
 3. 检查 DS1307 走时状态，异常则进入“需要对时”画面；
-4. 加载开机默认场景与精灵表；
+4. 加载开机默认场景与精灵表：从默认编号起环形选首个可加载场景（`scene_valid=TRUE` 且 magic/CRC 完整），未启用/空记录静默跳过；有效但损坏的记录跳过并叠显示内置“场景载入失败”全屏提示、报 `ALARM_FLASH_FAULT`，底层旧场景保持挂载；若整圈无可加载场景则显示内置维护画面等待 USB/BLE 下发，该空库态 `maintenance=0`、不拒普通写事务，收到可加载场景并刷新成功后自动离场、不黑屏、不卡死；
 5. USB 与 BLE 双通道上线，进入超级循环。
 
 ### 2.4 超级循环五步
@@ -132,3 +133,11 @@ firmware/
 | 08 | 固件架构与通信协议（why） | <https://doushenjiaoyu.feishu.cn/docx/JIrHd0PbRoJDvwxqNIic2totnJg> |
 | 09 | 调试记录与版本规划 | <https://doushenjiaoyu.feishu.cn/docx/PnRqd3JRjoOHw4xaCSbcbTCpnKd> |
 | 10 | 软件开发计划（how） | <https://doushenjiaoyu.feishu.cn/docx/AmsadSIQHoKehex7cztcckP2nBg> |
+
+## 更改记录
+
+- **2026-12-23，上位机联动 D1~D10（协议/架构口径收口，正文不改写）**：
+  1. 双通道架构的 transport 抽象与 `bsp/transport` 分层保留，但主固件一期只注册 BLE 通道、不枚举 USB CDC（`CAP_FLAG_USB` 不置位）；USB CDC 驱动与 framer 代码复用于独立 Burner 映像，8MiB 整片刷写、绝对地址读写全部归 Burner，见新分册 `docs/BURNER_PROTOCOL.md`；
+  2. 主固件新增 SYS `0x04 GET_UID` 白名单命令、GATT 三属性 UUID 冻结、默认密钥 CMAC 派生公式冻结，见 `docs/PROTOCOL.md` 各段段末更改记录；
+  3. 第 5 章 STORAGE 5.7 整库重灌机制保留实现，一期上位机不调用；全链路颜色顺序统一 RGB（D10），见 SCENE 6.6 段末更改记录；
+  4. 新增工作项与风险已登记在 `docs/PLAN_RISK.md` 第 14 章。

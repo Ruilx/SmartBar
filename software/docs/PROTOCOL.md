@@ -30,6 +30,11 @@
 - ringbuffer 写满时丢弃新字节并累加丢弃计数，禁止覆盖未读字节而撕裂中间帧；PC 单测必须覆盖环形回绕、坏 SOF、截断帧三类用例；
 - 可靠性分级：命令与 RES 事务帧保证可靠投递；DISP 实时帧在刷屏积压时允许丢弃旧待显帧、新帧优先，两类语义不得混用。
 
+> **更改记录（2026-12-23，配合 host-app 上位机决策 D2/D3）**
+>
+> 1. **主固件一期通道范围收口为 BLE**：主固件运行时不枚举 USB CDC 串口，本节中 USB CDC 字节流/双通道相关条款在主固件一期构建中不启用，`capability_flags` 的 `CAP_FLAG_USB` 位一期不置位；主固件对外业务通道仅 BLE。USB CDC 仅在独立 Burner 维护固件运行时枚举，属另一套协议，见新分册 `BURNER_PROTOCOL.md`。
+> 2. **GATT 属性冻结（D2）**：BLE GATT 服务/特征 UUID 定死如下，固件 `bsp/transport/ble_gatt` 按此补属性表（当前为空壳，列入编码待办）：主服务 `a8b50001-7f3c-4d6e-9c21-5a8e3f0d7b21`（primary）；写特征（主机→设备）`a8b50002-7f3c-4d6e-9c21-5a8e3f0d7b21`，属性仅 writeWithoutResponse；通知特征（设备→主机）`a8b50003-7f3c-4d6e-9c21-5a8e3f0d7b21`，属性 notify。本节既有 20B 保守分片、framer 重组与「分片不改逻辑帧」规则不变。
+
 ### 3.2 命令分类
 
 | 类 | 编码 | 用途 |
@@ -54,6 +59,10 @@
 - `dst_active=1` 时有效本地偏移为 `utc_offset_quarter_hours + dst_offset_quarter_hours`；上位机在 DST 开始/结束时同时下发新的本地壁钟和新状态；固件不维护 DST 规则。
 - 对时触发由上位机负责：首次连接、时区或 DST 配置变化、断线恢复以及可配置周期都可重新下发 `RTC_SET`；同步周期可由上位机设置，不在固件中依赖 NTP。
 - DEV 子码在 M6 收口，一期定稿为 `0x40 RTC_SET`、`0x41 TZ_SET`；设备启动和本地读取直接走 I2C，不为读取 RTC 设置额外协议子码。
+
+> **更改记录（2026-12-23，配合 host-app 上位机决策 D3）**
+>
+> 命令分类表中原「预留 0x6x~0xEx」的 **0x6x 段正式分配给独立 Burner 维护固件**（命令类 `CLS_BURNER = 0x6`）：主固件不注册任何 0x6x 命令，Burner 固件只注册 0x6x 维护命令，两套协议帧外壳同源但命令空间互斥；0x7x~0xEx 仍保留。Burner 命令字节、载荷与 1024B 大帧规则见新分册 `BURNER_PROTOCOL.md`。
 
 ### 3.2.1 命令载荷规则
 
@@ -221,6 +230,25 @@ typedef struct __attribute__((packed)) {
 #define AUTH_DIR_TAG             0x01u    /* tag = Truncate32(CMAC(key, AUTH_DIR_TAG ‖ nonce)) */
 ```
 
+> **更改记录（2026-12-23，配合 host-app 上位机决策 D1）：A 批追加第五个子码 `0x04 GET_UID`**
+>
+> - 子码 `0x04` GET_UID：请求载荷为空；成功响应为 F0 + 2B ack 头 + `get_uid_resp_wire_t`（8B UID）。
+>
+> ```c
+> /* sys_structs.h —— D1 追加：芯片 UID 查询，未认证白名单可达 */
+> #define CMD_SYS_GET_UID      CMD_MAKE(CLS_SYS, 0x4u)
+> #define CHIP_UID_LEN         8u
+>
+> typedef struct __attribute__((packed)) {
+>     uint8_t uid[CHIP_UID_LEN];   /* CH582 出厂 UID，按芯片寄存器原生字节序原样回传，固件不做变换 */
+> } get_uid_resp_wire_t;          /* 8B，静态断言 sizeof==8；带 2B ack 头整帧 payload 10B */
+> ```
+>
+> - 用途：上位机据此按第 4 章派生公式计算出厂默认密钥；CAP 25B 定长结构保持不变，UID 不进 CAP；
+> - 鉴权白名单由「PING、CAP、AUTH_REQ、AUTH_RESP」扩为「PING、CAP、AUTH_REQ、AUTH_RESP、GET_UID」，未认证通道可直接访问；除白名单外的认证规则不变；
+> - UID 不属机密但属设备标识，响应只在主动查询时返回，不进任何异步上报；固件需提供读取 CH582 UID 寄存器的 BSP 封装，并与派生函数共用同一份 UID 字节来源；
+> - 固件待办：实现该子码、派生算法（见第 4 章更改记录）及与上位机共享的已知答案向量。
+
 #### 3.4.3 B 批：实时画面与场景接口（DISP/SCENE）
 
 | CMD 宏 | 子码 | 名称 | 请求载荷 | 成功响应 |
@@ -230,6 +258,7 @@ typedef struct __attribute__((packed)) {
 | `CMD_SCENE_SET_VALUE` | 0x21 | 数字精灵实时值 | `set_sprite_value_wire_t`（6B） | F0 + 2B 头无体 |
 | `CMD_SCENE_REFRESH` | 0x22 | 当前场景重载 | 空 | 重建完成回 F0 + 2B 头无体 |
 | `CMD_SCENE_SET_GLYPHS` | 0x23 | 字模序列精灵内容 | `set_glyph_seq_wire_t`（2+seq_len，上限 18B） | F0 + 2B 头无体 |
+| `CMD_SCENE_SET_TEXT` | 0x24 | TEXT 精灵整串替换（只改 SRAM 影子、零 Flash 写） | `set_sprite_text_wire_t`（2+text_len，上限 25B） | F0 + 2B 头无体 |
 
 ```c
 /* disp_structs.h —— B 批 DISP 实时矩形 */
@@ -256,6 +285,7 @@ typedef struct __attribute__((packed)) {
 #define CMD_SCENE_SET_VALUE        CMD_MAKE(CLS_SCENE, 0x1u)
 #define CMD_SCENE_REFRESH          CMD_MAKE(CLS_SCENE, 0x2u)
 #define CMD_SCENE_SET_GLYPHS       CMD_MAKE(CLS_SCENE, 0x3u)
+#define CMD_SCENE_SET_TEXT         CMD_MAKE(CLS_SCENE, 0x4u)
 
 #define SCENE_VALID_FALSE          0u
 #define SCENE_VALID_TRUE           1u
@@ -279,14 +309,25 @@ typedef struct __attribute__((packed)) {
     uint8_t  seq_len;                            /* 0=清空；1~GLYPH_SEQ_MAX_CELLS */
     uint8_t  indices[GLYPH_SEQ_MAX_CELLS];       /* 逐格 glyph sheet 格号，帧中仅前 seq_len 个有效 */
 } set_glyph_seq_wire_t;     /* 上限 2+16=18B，只写 SRAM 运行态的 seq[] */
+
+/* 变长结构，线路实际长度 = 2 + text_len，后随 UTF-8 字节，不上线 padding */
+typedef struct __attribute__((packed)) {
+    uint8_t  sprite_id;                       /* 目标须为 TEXT 精灵 */
+    uint8_t  text_len;                       /* UTF-8 字节数，0=回落到 Flash default；上限 23 */
+    uint8_t  text[23];                       /* 定长影子，帧中仅前 text_len 个有效 */
+} set_sprite_text_wire_t;   /* 上限 2+23=25B，只写 SRAM 动态 TEXT 影子槽、不写 Flash */
 ```
 
 命令语义与校验：
 
 - DISP_RECT 的无状态直推、坐标/尺寸/像素约束与 228B、114 像素上限全部沿用 3.2.1；坐标越界、`width/height=0`、`pixfmt≠1`、`data_len` 与 `width*height*2` 或头后实际载荷不符、超出 228B 一律回 `ERR_BAD_ARG`；受理即回 F0，刷屏异步，积压按可靠性分级丢旧帧；
-- SCENE_SWITCH 载荷恰为 1B：`scene_id >= MAX_SCENES` 回 `ERR_BAD_ARG`；固件先用 `SCENE_RECORD_ADDR()` 定位记录。有效性由场景头的 `scene_valid` 与 `rec_magic` 共同判定：`scene_valid=SCENE_VALID_FALSE` 或 `rec_magic=0xFFFF` 回 `ERR_NOT_FOUND`；随后在主循环按 `scene_load()` 分片状态机读槽、重建 SRAM 挂载表/运行态与 palette（读 Flash 不忙等、期间维持旧画面），记录级或槽级 CRC 失败、或超过 `SCENE_LOAD_TIMEOUT_MS` 回 `ERR_FLASH` 并保持旧场景不动，**加载成功到 DONE 后才回 F0**，上位机以该 F0 作为可开始推实时值的时点（状态机见 6.2）；场景编号从 0 开始，有效范围为 `0..MAX_SCENES-1`；
-- SET_VALUE 载荷恰为 6B：`sprite_id≥MAX_SPRITES` 或该关系槽位为空（`def_slot=SCENE_SPRITE_SLOT_EMPTY`）回 `ERR_BAD_ARG`；固件经槽位取场景实例 `scene_sprite_t`，其 `present.glyph.fmt_mode≠GLYPH_FMT_NUMERIC` 回 `ERR_BAD_ARG`（RAW 控件不收 s32）；`value` 全 int32 范围在线路层合法，不因正负或数值大小 NACK；只写入对应 `sprite_runtime_t.numeric_value` 并由数字 formatter 生成 `seq[]` 后置脏，属命令类可靠投递，不产生任何 Flash 写；
+- SCENE_SWITCH 载荷恰为 1B：`scene_id >= MAX_SCENES` 回 `ERR_BAD_ARG`；固件先用 `SCENE_RECORD_ADDR()` 定位记录。**“上位机启用标记 `scene_valid`”与“设备完整性自检（`rec_magic`+`rec_crc32`）”是两个正交维度，必须分开判定、不得合并成一个“无效”**：
+  - **未启用/空记录（正常状态，不是错误）**：`scene_valid=SCENE_VALID_FALSE`，或擦除态 `rec_magic=0xFFFF`（从未写入），表示该编号场景被上位机关闭或尚不存在，回 `ERR_NOT_FOUND`、不弹任何告警，本地按键与默认场景选择直接静默跳过；
+  - **启用但完整性失败（错误状态）**：`scene_valid=SCENE_VALID_TRUE`（上位机声称可用）但 `rec_magic≠SCENE_REC_MAGIC` 或记录级 `rec_crc32`/槽级 CRC 校验失败，MCU 不盲信上位机标记、拒绝把坏数据当指令执行，回 `ERR_FLASH`；不卸载旧场景，只叠显示内置“场景载入失败”全屏提示画面（`BUILTIN_ASSET_ID_SCENE_LOAD_FAIL`，源 `scene_invalid.png`，构建期旋转为 142×428），底层上一可用场景仍保持挂载，下一次成功切换或 `SCENE_REFRESH` 成功后退出提示；
+  - **可加载**：`scene_valid=TRUE` 且 `rec_magic` 正确且 CRC 通过，才在主循环按 `scene_load()` 分片状态机读槽、重建 SRAM 挂载表/运行态与 palette（读 Flash 不忙等、期间维持旧画面），超过 `SCENE_LOAD_TIMEOUT_MS` 同样回 `ERR_FLASH`，**加载成功到 DONE 后才回 F0**，上位机以该 F0 作为可开始推实时值的时点（状态机见 6.2）；场景编号从 0 开始，范围 `0..MAX_SCENES-1`；
+- SET_VALUE 载荷恰为 6B：`sprite_id≥MAX_SPRITES` 或该关系槽位为空（`def_slot=SCENE_SPRITE_SLOT_EMPTY`）回 `ERR_BAD_ARG`；固件经槽位取场景实例 `scene_sprite_t`，其 `present.glyph.fmt_mode≠GLYPH_FMT_NUMERIC` 回 `ERR_BAD_ARG`（RAW 控件不收 s32）；**`present.glyph.src≠BIND_SRC_NONE(0)` 的绑定控件同样回 `ERR_BAD_ARG`——绑定控件数值唯一来自 reader、随全局 `temp_unit` 自动换算，禁止线路与采样双写**，仅 `src=0` 通用 NUMERIC 控件接受 SET_VALUE，它是无物理单位纯数字、切换摄氏/华氏不改变其值；`value` 语义为控件**当前显示定点整数**、标度由控件 `decimals` 决定（decimals=1 时 25.3 发 253），与 reader 末端送 formatter 的显示定点同形态、共用同一 NUMERIC formatter（含 `proc_id` 处理）；`value` 全 int32 范围在线路层合法、不因正负或数值大小 NACK；只写入对应 `sprite_runtime_t.numeric_value` 并由 formatter 生成 `seq[]` 后置脏，属命令类可靠投递，不产生任何 Flash 写；
 - SET_GLYPHS 为变长载荷、实际长度须恰为 `2+seq_len`：槽位越界/空槽、控件 `present.glyph.fmt_mode≠GLYPH_FMT_RAW`、`seq_len>GLYPH_SEQ_MAX_CELLS` 或超过该控件 `present.max_cells`、任一格号超出所绑 glyph sheet 描述槽的 `frame_count`，均回 `ERR_BAD_ARG`；`seq_len=0` 合法、表示清空序列（该控件框内不 blit 任何格）；通过后整体覆盖运行态 `seq[0..seq_len-1]` 并置脏，同样只驻 SRAM、不写 Flash；NUMERIC 控件收此命令回 `ERR_BAD_ARG`；
+- SET_TEXT 为变长载荷、实际长度须恰为 `2+text_len` 且 `text_len≤23`：槽位越界/空槽、目标不是 TEXT 精灵、`text_len>23`、或末尾出现被截断的不完整 UTF-8 码点，均回 `ERR_BAD_ARG`、不静默截断；设备维护 4 个 24B 影子槽（共 96B）与一张 4B 属主表 `dyn_owner[4]`（逐槽记 sprite_id、哨兵 0xFF 空闲，动态 TEXT 常驻合计 100B 静态、零 malloc），下发时按 sprite_id 在属主表 O(4) 线性查找：已持有槽则复用该槽整体覆盖、不另领，未持有才领首个 0xFF 空槽，当 4 个槽已被 4 个不同 sprite_id 占满且新 id 不在表中时回 `ERR_NO_SPACE`；`text_len=0` 合法、表示释放该 sprite_id 的属主（属主位回 0xFF、回落 Flash default 串，对本就未持有槽的 id 幂等成功）；通过后整体覆盖该槽 SRAM 串并置脏，**只驻 SRAM、不写 Flash**，SWITCH/REFRESH 的 `scene_load()` 清空属主表并回收全部影子槽；
 - SCENE_REFRESH 空载荷：丢弃当前 SRAM 运行态（全部实时值、脏标记与合成中间态），从最新活动场景槽重读精灵表与 palette 重建，与 SWITCH 共用内部同一个 `scene_load()`，区别仅在于不换 scene_id；活动槽 magic/CRC 损坏回 `ERR_FLASH` 并保持旧场景不动；
 - 三节点修改通道严格分离、均不经 SET_VALUE/SET_GLYPHS 改 Flash：精灵本体 `sprite_def_t`（类型、`pixfmt/palette_id`、宽高、`data_block/data_len` 与解码几何）走精灵定长区 RES 事务、以 `def_slot` 被多场景共享；场景实例 `scene_sprite_t`（引用哪个 `def_slot`、有符号 `x/y`、HIDDEN、`transform`、`present` 播放/绑定参数）随 zone=SCENE 整槽 A/B 事务提交，提交后发 SCENE_REFRESH 生效；实时值只写 SRAM。一期不提供单字段在线 Flash 写命令，避免绕过单写事务与 A/B 安全路径。
 
@@ -372,13 +413,19 @@ typedef struct __attribute__((packed)) {
 - CFG 三个子码均要求通道已认证，未认证回 `ERR_UNAUTH`；GET 响应把 16B 密钥段强制填 0（`key_seq` 正常回传）；SET 请求密钥段必须全 0（“不改密钥”哨兵），固件保留活动槽现有密钥与 key_seq，出现非 0 回 `ERR_BAD_ARG`，改密唯一入口是 CHANGE_KEY；
 - CFG_SET 与 CHANGE_KEY 落地复用全局唯一 `g_txn` 完成非活动槽擦除、CRC 与 A/B 翻转，与 RES 天然互斥、并发回 `ERR_BUSY`，应答同样延迟到提交完成；CHANGE_KEY 的 tag 校验失败回 `ERR_CRC_MISMATCH`，属已认证通道上的完整性错误，不累加鉴权 fail_count、不触发锁定；成功后 key_seq 递增、当前通道保持认证，其他通道旧钥在下次握手失效；
 - 写路径收口：100B 配置单帧即可承载，一期 CFG 写入统一走 CFG_SET；3.2.1 中 zone=CFG(1) 枚举保留编号但一期不启用 RES 路径，避免两条 CFG 写通道并存。
-- CFG_SET 整包字段级校验（闹钟校验另见 SCENE 6.4，任一项不过整包回 `ERR_BAD_ARG`、不部分生效）：`device_name[16]` 必须是合法 UTF-8 序列、不足字节填 0，不得含被截断的多字节码点或裸 0x00 之后再出现非 0 字节；内嵌 `timezone_config[4]` 取值范围与 `CMD_TZ_SET` 完全一致（`utc[-48,+56]`、`dst[0,+8]`、两标志仅 0/1、允许非整点）；二期才启用的 `sleep_schedule[4]` 与 `brightness_plan[4]` 一期写入必须全 0（非 0 一律拒绝，待二期启用时才放开范围校验，避免提前固化未实现语义）；`reserved[16]` 与一切保留位写入必须全 0；`default_scene_id` 取 0..15；该编号对应 `scene_valid=false` 时，启动后从该编号按 0..15 环形递增选择首个有效场景，不属于 `0..15` 则整包拒绝；`sensor_sample_period_sec` 仅接受闭区间 1~60、**越界整包 `ERR_BAD_ARG` 拒绝，不做“回落到默认值”的静默修正**（默认值 5 只在出厂/未配置时生效，不作为非法输入的兜底）；`maintenance` 仅允许 0/1，取其他值 BAD_ARG，且普通配置提交时该位应为 0、置 1 仅用于 STORAGE 5.7 整库重灌流程；`buzzer_default` 一期仅 bit7（蜂鸣器总使能）可取 0/1、bit6..0 为保留位必须写 0（默认占空由固件宏 `BUZZER_DEFAULT_DUTY` 决定、不由此字节携带）；`sched_flags` 的 bit0..2 为二期调度开关（定时熄屏/整点报时/闹钟总使能）、bit3..7 保留，因一期调度逻辑未实现，**一期该字节合法值仅 `0x00`，任一位置 1 整包拒绝**；密钥段规则不变（SET 必须全 0，改密只走 CHANGE_KEY）。
+- CFG_SET 整包字段级校验（闹钟校验另见 SCENE 6.4，任一项不过整包回 `ERR_BAD_ARG`、不部分生效）：`device_name[16]` 必须是合法 UTF-8 序列、不足字节填 0，不得含被截断的多字节码点或裸 0x00 之后再出现非 0 字节；内嵌 `timezone_config[4]` 取值范围与 `CMD_TZ_SET` 完全一致（`utc[-48,+56]`、`dst[0,+8]`、两标志仅 0/1、允许非整点）；二期才启用的 `sleep_schedule[4]` 与 `brightness_plan[4]` 一期写入必须全 0（非 0 一律拒绝，待二期启用时才放开范围校验，避免提前固化未实现语义）；`reserved[15]`（偏移 85..99）与一切保留位写入必须全 0；`temp_unit`（偏移 84）仅接受 `TEMP_UNIT_C=0`/`TEMP_UNIT_F=1`、其他值整包 `ERR_BAD_ARG` 不回落，合法切换不触发物理采样、仅从 SRAM 缓存重算并扇出刷新（见 RUNTIME 9.4）；`default_scene_id` 取 0..15；该编号对应 `scene_valid=false` 时，启动后从该编号按 0..15 环形递增选择首个有效场景，不属于 `0..15` 则整包拒绝；`sensor_sample_period_sec` 仅接受闭区间 1~60、**越界整包 `ERR_BAD_ARG` 拒绝，不做“回落到默认值”的静默修正**（默认值 5 只在出厂/未配置时生效，不作为非法输入的兜底）；`maintenance` 仅允许 0/1，取其他值 BAD_ARG，且普通配置提交时该位应为 0、置 1 仅用于 STORAGE 5.7 整库重灌流程；`buzzer_default` 一期仅 bit7（蜂鸣器总使能）可取 0/1、bit6..0 为保留位必须写 0（默认占空由固件宏 `BUZZER_DEFAULT_DUTY` 决定、不由此字节携带）；`sched_flags` 的 bit0..2 为二期调度开关（定时熄屏/整点报时/闹钟总使能）、bit3..7 保留，因一期调度逻辑未实现，**一期该字节合法值仅 `0x00`，任一位置 1 整包拒绝**；密钥段规则不变（SET 必须全 0，改密只走 CHANGE_KEY）。
 
 芯片资源核对（CH582F，结论：可行且零新增常驻缓冲）：
 
 - C 批最大线路载荷为 RES DATA 整帧 240B 与 CFG blob 100B，均在既有 256B 线性帧缓冲内，BLE `BLE_GATT_MIN_PAYLOAD=20` 兜底分片与 USB CDC 字节流重组都是现成机制，与 GATT MTU 解耦；
 - 100B 配置工作副本与 END 的 CRC32 读回都复用 4KiB Flash 搬运缓存，不另开缓冲；`g_txn` 仅增约 2B 响应路由，落在第 8 章“写事务与杂项 1KiB”预算内；
 - CHANGE_KEY 的 AES-ECB 解密与 CMAC 走片内 AES-128 硬件，20B 载荷在帧缓冲内处理；本批不新增错误码、不突破帧长、不改变 SRAM 总量级。
+
+> **更改记录（2026-12-23，配合 host-app 上位机决策 D3）：一期上位机不触发整库重灌维护态**
+>
+> - 本节与 3.2.1 中「逼近 `ERR_NO_SPACE` 由上位机触发 STORAGE 5.7 整库重灌」「`maintenance=1` 维护态」的主机侧编排一期不启用：上位机一期对主固件只发业务/增量命令，`CFG_SET` 的 `maintenance` 位一期恒提交 0；固件侧 5.7 状态机、维护画面与字段校验仍按冻结规格实现并保留，作为二期启用项，不得删除；
+> - 8MiB 整片 W25Q64 全量刷新统一改由独立 Burner 维护固件经 USB CDC 串口完成，协议见 `BURNER_PROTOCOL.md`，与本主协议不共享命令空间；
+> - 上文资源核对中提到的 USB CDC 字节流重组机制，在主固件一期构建中不启用，以 3.1 更改记录的通道收口为准。
 
 #### 3.4.5 D 批：外设控制与主动上报接口（DEV/REPORT）
 
@@ -535,9 +582,9 @@ typedef struct __attribute__((packed)) {
 
 - LED/BACKLIGHT/BUZZER 均需认证，受理即回 F0，硬件（TMR1+DMA/PWM）后台自跑、主循环不等待动作完成；LED 一条命令整组写 8 灯，不提供单灯子命令；蜂鸣器 `freq=0` 表示停止，`freq≠0` 时 `duration_ms=0` 或 `>BUZZER_MAX_MS`、`duty_pct>100` 回 `ERR_BAD_ARG`，新 PULSE 覆盖正在进行的发声，一期不做音符序列；蜂鸣器发声来源有三类：0x44 受控脉冲（一期，认证命令）、本地闹钟提醒与整点报时（二期，sys_config 结构已占位，到点由本地调度直接驱动、不依赖连接也不走 0x44），三者共用同一驱动与 2700Hz/2s/duty 上限保护，蜂鸣器响声本身不产生 F5 上报；
 - 设备按系统配置中的 `sensor_sample_period_sec` 周期自动采集（单位秒、默认 5、可经 CFG_SET 在 1~60 内调整，见 6.4），两路各占一块 SRAM 缓存（AHT 9B、VEML 13B，合计 24B，见第 8 章），GET/STATUS 只接受具体 id（1/2），`0xFF` 及其他值回 `ERR_BAD_ARG`；
-- GET 缓存为 EMPTY 时回 `ERR_NOT_READY`，VALID 时回对应 9B/13B 体；STATUS 任何状态都回 6B 体、不报 NOT_READY；REFRESH 接受具体 id 或 `0xFF`（两路全刷新），目标在测量中回 `ERR_BUSY`，空闲则启动一次采样回 F0，完成只更新缓存、不推送；
-- 全程整数定点、无浮点；AHT 温湿度为 0.01 单位 centi，VEML 只透传 RGBC 原始计数，光学量换算（lux、色温等）归上位机；
-- F2 由 9.2 按键状态机迁移时产生、载荷仅 1B 事件码不带 tick（CLICK 本地循环切有效场景、DOUBLE 保留、LONG 为预留本地长按功能位、开机窗口内 POWER_HOLD 先进入“擦除数据”确认态，确认态只由独立的 5 秒确认长按触发擦除，功能分配见第 4 章）；F4 在渲染遇字库缺字时产生；F5 告警码见枚举，param 语义随码定义；F3 一期只登记子码、载荷复用 GET 的 9B/13B 体，主动推送留二期（见第 13 章）。
+- GET 缓存为 EMPTY 时回 `ERR_NOT_READY`，VALID 时回对应 9B/13B 体；STATUS 任何状态都回 6B 体、不报 NOT_READY；REFRESH 接受具体 id 或 `0xFF`（两路全刷新），目标在测量中回 `ERR_BUSY`，空闲则启动一次采样回 F0，完成只更新缓存、不产生线路推送（F3 一期不启用），但会向内部事件队列投一个 `SOURCE_READY` 驱动当前场景的绑定控件刷新（设备内事件、不上线，完整扇出/去重/渲染时序见 RUNTIME 9.3）；周期自动采样完成走同一回调；
+- 全程整数定点、无浮点；AHT 温湿度为 0.01 单位 centi、VEML 只透传 RGBC 原始计数，光学量换算（lux、色温等）归上位机；**此处 0.01 centi 既是 wire/SRAM 缓存标度，也是场景绑定域 reader 的 canonical 输入**——绑定域 `BIND_SRC_AHT30=2/VEML6040=3` 与本命令域 `SENSOR_ID_*=1/2` 是两套独立编号、靠驱动/注册表映射，严禁假设相等或互相 cast；摄氏 0.1/整数位、华氏等显示量化与 `proc_id` 离散变换只发生在 reader→formatter（向零截断、封闭枚举，定义见 SCENE 6.3），wire 与 SRAM 缓存始终保持原生 centi、不被显示单位改写；
+- F2 由 9.2 按键状态机迁移时产生、载荷仅 1B 事件码不带 tick（CLICK 本地环形切下一个可加载场景、DOUBLE 保留、LONG 为预留本地长按功能位、POWER_HOLD=4 仅在正常运行态产生；开机武装窗口内的按住不走普通 key_fsm、不产出 POWER_HOLD，而是进入开机擦除警告态，经“松开→二次按住满 5s”两段式才擦除，详见第 4 章 factory erase 状态机）；F4 仅在 TEXT 渲染遇规范/扩展字库缺字时产生（可走 FONT_EXT 在线补字）；RAW glyph 素材缺失或格号越出 sheet `frame_count` 不发 F4，该控件静默留空、只输出一条可关的 `LOG_WARN` 串口日志（见 SCENE 6.3）；F5 告警码见枚举，param 语义随码定义；F3 一期只登记子码、载荷复用 GET 的 9B/13B 体，主动推送留二期（见第 13 章）。
 
 ### 3.5 可靠性投递与重放语义
 
@@ -547,7 +594,7 @@ typedef struct __attribute__((packed)) {
 - **同步请求-响应＋上位机超时重发**：上位机发出同步命令后等待该帧 `echo_seq` 的 F0/F1；在应用层超时（超时值由上位机实现，设备侧不维护会话等待窗口）内未收到响应时，**原样重发同一请求**（CMD 与业务参数不变，frame SEQ 可保留也可重新分配，设备不据此判重）。frame SEQ 仅用于 echo 关联与调试，**不作为重放判定依据、不实现多帧接收窗口**。
 - **幂等分级（决定重放是否安全）**：
   1. 只读/无副作用命令——PING、CAP、`CFG_GET`、`SENSOR_GET/STATUS`：天然幂等，任意次重发安全，每次返回当前真实状态；
-  2. 实时覆盖写——`DISP_RECT`、`SCENE_SET_VALUE/SET_GLYPHS`、`LED_SET/BACKLIGHT_SET/BUZZER_PULSE`、`SENSOR_REFRESH`、`RTC_SET`：同参重放等价于再设置一次、终态确定相同，设备照常执行并回 F0，不产生累积副作用；其中 DISP 另按 3.1 在积压时丢旧帧、新帧优先；`RTC_SET` 只写 DS1307 I2C、不占 `g_txn`，故归本档；
+  2. 实时覆盖写——`DISP_RECT`、`SCENE_SET_VALUE/SET_GLYPHS/SET_TEXT`、`LED_SET/BACKLIGHT_SET/BUZZER_PULSE`、`SENSOR_REFRESH`、`RTC_SET`：同参重放等价于再设置一次、终态确定相同，设备照常执行并回 F0，不产生累积副作用；其中 DISP 另按 3.1 在积压时丢旧帧、新帧优先；`RTC_SET` 只写 DS1307 I2C、不占 `g_txn`，故归本档；
   3. Flash 写——RES 四阶段、`CFG_SET`、`TZ_SET`、`CHANGE_KEY` 及 zone=SCENE/FONT_EXT/OTA 事务：RES DATA 重复片按 `(txn_id, offset, data_len, payload_crc32)` 幂等去重、命中只回 ACK 不二次 page program（见 3.2.1）；全局单写事务互斥，事务进行中的并发/重发回 `ERR_BUSY`；`CFG_SET/CHANGE_KEY/TZ_SET` 复用同一 `g_txn` 与 CFG A/B 槽，提交进行中重发回 `ERR_BUSY`，提交完成后上位机重发同一 blob 时，与活动槽内容一致则直接回 F0、不再做 A/B 翻转，内容不同则作为一次正常新提交走 A/B（结果仍自洽）；`TZ_SET` 仅替换 sys_config 内 4B 时区段、提交成功才回 F0（见 3.4.5）；`CHANGE_KEY` 一旦成功、设备已递增 key_seq，用旧钥/旧世代构造的迟到重放包裹在新会话校验失败，回 `ERR_CRC_MISMATCH` 或重新鉴权 `ERR_UNAUTH`，密钥世代不会回退。
 - **设备不主动重推应答**：F0/F1 若在链路丢失，统一由上位机超时重发请求来驱动再次应答，设备不缓存历史响应、不做应答重发队列。
 - **上报帧不保证送达**：F2/F4/F5 一期为单向通知（见 3.4.1），丢失不补、不设确认；上位机若需要确保不遗漏，改用同步查询命令主动拉取（传感器用 GET/STATUS、容量与告警态用 CAP/后续查询），F3 主动推送二期再做。
@@ -565,17 +612,35 @@ typedef struct __attribute__((packed)) {
 - 认证状态绑定通道实例，断线即失效；失败 5 次锁定 30s（`AUTH_MAX_FAILS`、`AUTH_LOCKOUT_SEC` 宏可配）；AUTH_REQ 可覆盖旧未决 nonce 但不计入失败次数；白名单仅放行 PING、能力查询与两个 AUTH 命令；
 - nonce 优先用硬件 TRNG，待 M0 核实随机源 API 与 BLE 库是否争用；不达标时用 PRNG 兜底，种子混入芯片 UID、RTC 秒计数、上电复位计数与 SRAM 上电随机态，避免 RTC 未对时时播种熵不足；
 - 改密走 CFG 类专用子码且要求通道已认证，禁止新密钥明文上路：载荷为 `enc_new_key[16] ‖ cmac_tag[4]`，其中 `enc_new_key = AES_ECB(old_key, new_key)`。标签计算口径封死、与握手 CMAC 用域分隔常量区分防上下文混用：`cmac_tag = Truncate32(CMAC(old_key, CHANGE_KEY_DIR_TAG(0x02) ‖ enc_new_key[16]))`——密钥用 **old_key**（证明持有旧钥才有资格改密）、输入为 1B 方向常量 `0x02` 拼接 **16B 密文**（不拼明文新钥，标签不泄露也不重复握手的 `0x01 ‖ nonce` 构造），总输入 17B，Truncate32 取 CMAC 输出高 4 字节的规则与握手一致；设备先用 old_key 校验 tag、再用 old_key 解出 new_key，tag 不符回 `ERR_CRC_MISMATCH`（不累加 fail_count、不锁定），通过后按 CFG A/B 槽原子提交并递增 key_seq、掉电仍旧钥；该 CMAC 必须配 RFC 4493 向量与一组 `(old_key,enc_new_key)→tag` 已知答案做 PC/板端单测；
+
+> **更改记录（2026-12-23，配合 host-app 上位机决策 D1/D9）：默认密钥派生算法冻结**
+>
+> 本章正文只冻结了「一芯一密由芯片 UID 单向派生」原则，派生式当时待定，现定死：
+>
+> ```
+> K_default = AES-128-CMAC(K_factory, 0x10 ‖ UID[8])
+> ```
+>
+> 即输入为 1B 派生标签 `0x10` 后接 8B 芯片 UID（共 9B），输出取完整 16B CMAC 作为出厂默认密钥。
+>
+> - `K_factory` 为 16B 工厂主密钥，仅存在于安全产线环境与固件密钥模块，**禁止写入任何 Git 仓库、上位机静态资源或日志**；量产注入方式（产线烧写/受保护区）由 M0 收口；
+> - CMAC 采用 RFC 4493 的 AES-128-CMAC：子密钥生成、最后一块不足 16B 补 `0x80` 等规则按标准执行，与正文既有 CMAC 实现共用同一套原语；
+> - UID 取数与 3.4.2 新增 `GET_UID(0x04)` 回传的 8B 为同一字节序列、同一字节序，派生时不再另做端序变换；
+> - 上位机侧不依赖 WebCrypto，以纯 TypeScript 自研等价 AES-128 单块与 RFC4493 CMAC（D9）；固件实现须与 FIPS-197/RFC4493 公开向量及双方约定的派生已知答案向量全部对齐，向量文件随编码落地、跨端共享；
+> - 会话与存储规则不变：K_default 仅用于首次认证/改密握手，改密后 K_cfg 生效；密钥仍按正文存配置区、用后从 RAM 清零；上位机一期只在内存会话中持有密钥、不做持久化。
+
 - **PB22 的职责按“上电硬件采样”与“运行态普通按键”两个时间面严格分离（更正早期“上电按时长分两档”的错误模型，防止日常切场景误擦数据）**。PB22 物理上是 CH582 的 BOOT 按键，但它在上电瞬间和进入用户固件之后是两套完全独立的机制，不存在“上电按住软件分短档/长档”：
-  - **上电瞬间按住＝CH582 硬件 ISP 下载模式（终极救砖，芯片固化行为、不受我方固件控制）**：关机按住 PB22 上电时，CH582 在执行任何用户固件（含我方常驻 bootloader）之前，由芯片内置 bootROM 采样下载脚并进入 ISP 烧录等待，由上位机烧录工具重写**片内 code flash**。这是芯片硬件逻辑、没有软件等待超时或模式分档，烧录工具可写入任意版本固件，故“强制刷入/降级救砖”在这条路径天然成立、不需要应用固件开口子；ISP 只接触 CH582 片内 flash，不产生任何片外 W25Q64 访问，因此 sys_config、密钥与 `key_seq`、SCENE、精灵区、FONT_EXT、DS1307 全部保持原样——**刷固件救砖与擦用户数据在物理上就是两件事，ISP 不会误擦用户区**；
+  - **上电瞬间按住＝CH582 硬件 ISP 下载模式（终极救砖，芯片固化行为、不受我方固件控制）**：关机按住 PB22 上电时，CH582 在执行任何用户固件（含我方常驻 bootloader）之前，由芯片内置 bootROM 采样下载脚并进入 ISP 烧录等待，由上位机烧录工具重写**片内 code flash**。这是芯片硬件逻辑、没有软件等待超时或模式分档，烧录工具可写入任意版本固件，故“强制刷入/降级救砖”在这条路径天然成立、不需要应用固件开口子；ISP 只接触 CH582 片内 flash，不产生任何片外 W25Q64 访问，因此 sys_config、密钥与 `key_seq`、SCENE、精灵区、FONT_EXT、DS1307 全部保持原样——**刷固件救砖与擦用户数据在物理上就是两件事，ISP 不会误擦用户区**。进入该模式后运行的已是芯片 bootROM 与 WCHISP 烧录工具、不再是我方固件，设备侧对刷入内容不做任何版本或内容限制，也不再对其负责（“固件都不是了”即跳出本规格管辖）；
   - **应用级 OTA 不设版本限制或按键降级分支**：正常运行中经 `zone=OTA` 的升级走 STORAGE 5.8 的常驻 bootloader 搬运，镜像头 `fw_version` 不参与版本比较，应用 OTA 接收任意合法三段版本；固件跑飞、bootloader 异常或需要烧任意版本时统一走上面的 CH582 硬件 ISP。两条升级通道互相独立：应用 OTA 服务日常升级，硬件 ISP 是最终兜底；
   - **进入用户模式后 PB22 就是普通外置按键**（9.2 `key_fsm` 的 CLICK/DOUBLE/LONG/POWER_HOLD 事件），由 app 层分配功能，全部为本地行为、无对应 BLE/USB 线路命令：
-    - **CLICK 单击（短按）＝本地场景循环切换（已拍板固定）**：在有效场景号 `0..MAX_SCENES-1`（即 `0..15`）之间回环切换、跳过 `scene_valid=SCENE_VALID_FALSE` 的无效记录，等价于在本机内部触发一次场景加载，纯 SRAM/加载动作、**不写任何 Flash、更不可能擦数据**，也不依赖蓝牙连接；
-    - **DOUBLE 双击**：一期保留事件、不分配功能；
-    - **LONG 普通长按（1.5s）＝保留的标准本地长按功能位（已冻结）**：它是一个有效按键事件、经 F2 照常上报，一期不绑定固定业务动作，专门把这个手势位留给二期“清除蓝牙绑定”或其他本地功能；是否真有可解绑的对象见本节末“配对/绑定/解绑”说明——**一期不做 SMP 绑定、设备内没有持久绑定记录，故一期该键不执行解绑**；
-    - **POWER_HOLD（按住满 3s）与出厂复位手势（评审已冻结，含屏上再次长按确认）**：出厂复位是唯一会擦用户数据的高危动作，采用“窄开机窗口刻意长按 + 再次持续长按确认”双保险，与每天都会按的短按切场景彻底隔离。完整时序如下：
-      - **第一步（只进确认态，尚未擦任何数据）**：以“按下沿”时刻为准，仅当 PB22 在进入用户模式起的武装窗口 `FACTORY_ARM_WINDOW_MS = 3000u`（开机后 3 秒内）被按下、并保持满既有 `POWER_HOLD=3000ms` 阈值时，才进入出厂复位确认态、屏幕弹出“请再长按 5 秒确认擦除”的提示；按下沿落在窗口之外（正常使用中）的任何 3s 长按都不进入该状态、不擦数据。能进入用户模式本身说明上电 ISP 采样未命中，故此窗口手势与硬件 ISP 不会重叠；
-      - **第二步（独立的确认长按才真正擦除）**：确认态下松开第一步按键时不得把该释放折算成 CLICK；随后用户必须再次按住 PB22 并持续满 `FACTORY_CONFIRM_HOLD_MS = 5000u`；达到 5 秒时才执行整机擦除，不以短按/单击或释放作为确认。确认态屏蔽普通 key_fsm 的 LONG/POWER_HOLD 映射，只独立计量这次确认按压；确认态下若收到新的短按/CLICK、双击/DOUBLE、普通长按手势（对应一段独立的 1.5s 以内/普通长按操作），或确认按压在 5 秒前释放，一律取消并恢复正常，不擦数据；确认态的任何状态量不得直接调用擦除函数，只有达到完整确认时长的确认长按才允许到达擦除调用；
-      - **取消路径（防呆）**：确认态下收到 CLICK、DOUBLE、LONG、超时、或未达到 5 秒就释放，均自动取消并返回正常运行、不擦任何数据；该超时时长 `FACTORY_CONFIRM_TIMEOUT_MS` 在 M0 实测前只保留语义化宏、不提前写死秒数；
-- **出厂复位的擦除边界（仅在上述确认态内再次 5 秒长按到时之后才执行，纯本地、不可远程）**：① 密钥重置为按芯片 UID 单向派生的出厂默认密钥；② `key_seq` 归零；③ `sys_config` 恢复出厂默认（维护标志清零）；④ 擦除用户可写区——SCENE A/B、精灵描述槽区与数据区、FONT_EXT 扩展区；规范字库区、片内 `.builtin_assets`、片外 OTA 镜像区一律不动。复位幂等可重复、正常无“恢复失败”中间态（UID 派生必然成功），仅擦除中 Flash 硬件故障才停留内置错误画面报 `ALARM_FLASH_FAULT`、下次重新进入可再次执行；复位不经过 BLE/USB 协议、无线路命令、不能被远程触发；
+    - **CLICK 单击（短按）＝本地场景循环切换（已拍板固定）**：在 `0..MAX_SCENES-1`（即 `0..15`）间环形前进、定位下一个**可加载**记录，等价于在本机内部触发一次场景加载，纯 SRAM/加载动作、**不写任何 Flash、更不可能擦数据**，也不依赖蓝牙连接。跳过规则区分两类：`scene_valid=FALSE`/空记录属正常未启用、静默跳过不告警；`scene_valid=TRUE` 但 magic/CRC 损坏的记录同样跳开、不停在坏场景，但闪现一次内置“场景载入失败”全屏提示画面 `BUILTIN_ASSET_ID_SCENE_LOAD_FAIL`（不回线路错误、仅本机提示）后继续寻找；若环扫一整圈没有任何可加载场景，则进入下文“空库/无可用场景维护画面”；
+    - **DOUBLE 双击**：一期保留事件、不分配功能；仅当组成它的两次按压都短于 1.5s 的 LONG 阈值时才成立——任一次按压已经升级为 LONG/POWER_HOLD 都不构成双击；双击窗内第二按升级为长按时，第一按挂起的待定 CLICK 同时撤销、不遗留补发（见 RUNTIME 9.2 锁存分流）；
+    - **LONG 普通长按（1.5s）＝保留的标准本地长按功能位（已冻结）**：它是一个有效按键事件、经 F2 照常上报，一期不绑定固定业务动作，专门把这个手势位留给二期“清除蓝牙绑定”或其他本地功能；是否真有可解绑的对象见本节末“配对/绑定/解绑”说明——**一期不做 SMP 绑定、设备内没有持久绑定记录，故一期该键不执行解绑**；LONG（及 POWER_HOLD）一旦在本次按压中发出，其释放沿不补投 CLICK、不打开双击窗口，也不与释放后的下一次按压组合成 DOUBLE；
+    - **开机擦除手势（评审已冻结，单按钮两段式确认；运行态 POWER_HOLD 不擦数据）**：出厂复位是唯一会擦用户数据的高危动作，而设备只有 PB22 一个键、没有独立“确定/取消”键，故用“开机窗口按住唤起警告框 → 松开 → 再次独立长按 5 秒确认”编码确定，与每天都会按的短按切场景彻底隔离。开机武装窗口（进入用户模式起 `FACTORY_ARM_WINDOW_MS=3000u`）之外产生的运行态 POWER_HOLD 不绑定擦除、不擦任何数据；窗口内按下并去抖即进入全屏擦除警告态（无需按满运行态 3s），详细 S0..S4 状态机见 RUNTIME 9.2，要点：
+      - **唤起只进警告态、不擦数据**：窗口内按住仅弹全屏擦除警告框；警告框使用内置固定 UI 合成，不占新增 builtin asset ID；必须先松开第一按，再产生一次新的按下沿并独立持续满 `FACTORY_CONFIRM_HOLD_MS=5000u` 才是“确定”，警告态全程旁路并吞掉普通 key_fsm 的 CLICK/DOUBLE/LONG/POWER_HOLD（第一步释放也不折算 CLICK）；
+      - **三类情形一律取消、正常进系统且零擦除**：①进入警告态后从没松开（`FACTORY_CONFIRM_TIMEOUT_MS=5000u` 内无释放沿）；②松开后 5 秒内不再按下；③再次按下但在满 5 秒前释放。代码里擦用户区的调用点只允许“第二次确认按住满 5 秒到时”这一条本地路径到达，警告态其他任何状态量、任何 key_fsm 事件都无权调擦除；
+      - 确认后执行整机擦除并经 `FACTORY_ERASE_WAIT_MS=5000u` 提示约 5 秒重启；该手势纯本地、无 BLE/USB 命令、不可远程，能进用户模式即说明上电 ISP 未命中、两者不重叠；
+- **出厂复位的擦除边界（仅在开机擦除状态机 S3 第二次确认按住满 5s、进入 S4 之后才执行，纯本地、不可远程）**：① 密钥重置为按芯片 UID 单向派生的出厂默认密钥；② `key_seq` 归零；③ `sys_config` 恢复出厂默认（维护标志清零）；④ 擦除用户可写区——SCENE A/B、精灵描述槽区与数据区、FONT_EXT 扩展区；规范字库区、片内 `.builtin_assets`、片外 OTA 镜像区一律不动。复位幂等可重复、正常无“恢复失败”中间态（UID 派生必然成功），仅擦除中 Flash 硬件故障才停留内置错误画面报 `ALARM_FLASH_FAULT`、下次重新进入可再次执行；复位不经过 BLE/USB 协议、无线路命令、不能被远程触发；
+- **无可用场景时的内置维护画面（出厂复位后空库的正常落点）**：开机按 `default_scene_id` 环形选择、或按键环扫一整圈后，若 16 条记录里没有任何一个“可加载”，设备不报错卡死也不黑屏，统一显示片内 `.builtin_assets` 只读内置维护画面 `BUILTIN_ASSET_ID_MAINTENANCE`（源素材 `software/assets/maintenance.png`，428×142，构建期旋转为 NV3007 全屏 142×428 并按 STORAGE 5.1.1 定稿的 MONO1_RLE_PAL2 单色资产体固化（绘制时展开为 RGB565 送屏），见 STORAGE 5.1.1），提示“需要维护/等待下发场景”。两种成因分别处理：①全部为未启用/空记录（典型为刚出厂复位、尚未下发场景）属正常空库、不报 ALARM；②存在 `scene_valid=TRUE` 却 magic/CRC 损坏的记录则同时叠显示“场景载入失败”全屏提示画面（`BUILTIN_ASSET_ID_SCENE_LOAD_FAIL`）并报 `ALARM_FLASH_FAULT`；若同时存在空库与损坏记录，维护画面仍为底图，损坏提示作为覆盖层。该画面下 USB 与 BLE 通道照常在线、可正常鉴权并接收 zone=SCENE/RES 写入——这与 STORAGE 5.7 靠 `maintenance=1` 进入的整库重灌维护态共用同一张内置图但触发条件不同：空库画面不置维护标志、也不拒绝普通写事务；收到含至少一个可加载场景的整槽提交并 SCENE_REFRESH 成功后自动离开该画面、进入首个可加载场景；
 - **配对/绑定/解绑口径（解释一期为什么没有“蓝牙解绑”可做）**：BLE 标准的“配对（pairing）/绑定（bonding）”属于链路层 SMP——配对建立加密链路，绑定是把长期密钥 LTK 持久存入 Flash 供下次免配对重连。SmartBar 一期 GATT 开放连接、**不启用 SMP 配对/绑定、不依赖链路级加密**，安全完全放在应用层 AUTH 挑战应答（nonce＋一芯一密 AES-CMAC）；而每通道的 `auth_state_t`（authenticated/nonce/失败计数/锁定时刻）是内存态、断线即失效、不落 Flash，重连重新走一次 AUTH 即可。因此设备里**不存在任何持久“蓝牙绑定关系”，没有可供手动解绑的对象**：换手机、重装 App、重新连接都直接重新认证，旧设备丢失或密钥泄露靠改密（CHANGE_KEY）兜底。只有二期若启用 SMP bonding（持久化 LTK/bond 记录），才需要“清除绑定信息”的手动入口，届时再映射到上面预留的普通长按或专用手势；链路级加密同样列入二期。PB22 的 ISP 下载、运行按键功能与出厂复位手势均无远程触发入口。
 

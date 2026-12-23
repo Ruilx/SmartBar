@@ -13,6 +13,7 @@
 #define TEST_MODE_WS2812  4
 #define TEST_MODE_BUZZER  5
 #define TEST_MODE_LCD     6
+#define TEST_MODE_FLASH_PRIMER 7
 
 #ifndef SMARTBAR_HSE_XTAL_HZ
 #define SMARTBAR_HSE_XTAL_HZ 32000000u
@@ -40,5 +41,6 @@ void test_aht30_run(void);
 void test_ws2812_run(void);
 void test_buzzer_run(void);
 void test_lcd_run(void);
+void test_flash_primer_run(void);
 
 #endif

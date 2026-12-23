@@ -21,6 +21,8 @@ static void run_selected_test(void)
     test_buzzer_run();
 #elif TEST_MODE == TEST_MODE_LCD
     test_lcd_run();
+#elif TEST_MODE == TEST_MODE_FLASH_PRIMER
+    test_flash_primer_run();
 #else
     printf("[TEST] Unknown TEST_MODE\r\n");
 #endif

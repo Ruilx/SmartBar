@@ -4,6 +4,8 @@
 
 ## 测试固件
 
+默认 PlatformIO 环境现在是 SmartBar 主程序；使用 `-e` 构建或下载板级测试环境。
+
 在 `software/` 下执行：
 
 ```bash
@@ -13,6 +15,7 @@ pio run -e genericCH582F-test-aht30 -t upload
 pio run -e genericCH582F-test-ws2812 -t upload
 pio run -e genericCH582F-test-buzzer -t upload
 pio run -e genericCH582F-test-lcd -t upload
+pio run -e genericCH582F-test-flash-primer -t upload
 ```
 
 烧录后使用 USB 数据线连接板载 USB 口。Windows/Linux/macOS 会枚举出一个 USB
@@ -37,5 +40,27 @@ pio device monitor
 - 蜂鸣器：PA11/TMR2 以 2700Hz、最大 30% 危险占空比限制进行短提示音测试。
 - NV3007 LCD：PA4 RST、PB4 RS、PA12 CS、PA13 SCK、PA14 MOSI、PB7 背光；
   硬件复位后执行初始化序列，并依次显示红绿蓝白、彩条和熄灭画面。
+- Flash primer：擦除并写入 CFG A/B、SCENE A/B 和首批精灵描述槽；
+  写入成功后重置并烧录默认固件，主程序会按 scene_slot 加载首条有效
+  scene 并显示温湿度示例画面。该固化测试会覆盖片外 Flash 的对应分区；
+  其他分区不会写入。
 
 测试工程使用 CH582F 的 32MHz 外置晶振作为 HSE，并由 PLL 切换到 60MHz 系统主频。
+
+## 主机纯逻辑单测
+
+硬件无关单测已迁移到 [`unit/`](./unit/)：
+
+- AES/CMAC 已知答案
+- 帧与 CRC
+- 鉴权、事务与配置校验
+- 传感器缓存与采样调度
+- PB22 单击/双击/长按与出厂擦除状态机
+- 主循环、维护态与 OTA 参数逻辑
+
+在 Windows 上运行：
+
+```bat
+cd software\tests\unit
+run_host_tests.bat
+```

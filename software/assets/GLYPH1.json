@@ -1,0 +1,29 @@
+{
+  "source": "software/assets/GLYPH1.png",
+  "source_size": [
+    540,
+    85
+  ],
+  "pixfmt": "MONO1_MSB",
+  "frame_width": 45,
+  "frame_height": 85,
+  "frame_count": 12,
+  "frame_mapping": [
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "minus",
+    "dot"
+  ],
+  "packed_width": 540,
+  "packed_height": 85,
+  "packed_bytes": 5780,
+  "packed_file": "software/assets/GLYPH1.mono1.bin"
+}

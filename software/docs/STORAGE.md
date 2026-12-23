@@ -14,18 +14,22 @@
 
 - **用途与边界**：开机画面、错误画面、维护/对时提示画面与内置提示音等“出厂即有、不依赖片外 W25Q64、不接受上位机运行时修改”的素材固化在 CH582F 片内 512KiB；用户场景/精灵/扩展字库/自创节拍等“用户控制状态”素材仍全部走片外 RES 事务（见 5.2、5.5），两条路径不混。这也为 5.7 的内置维护画面与启动早期（BLE、片外 Flash 尚未就绪时）的开机/错误画面提供不依赖片外的来源。
 - **链接与只读**：链接脚本划独立只读段 `.builtin_assets`，资产以 `const` 落段、随固件镜像一次烧录；运行时按片内内存映射直接寻址读取（XIP），不产生任何片内擦写、不新增运行时写协议、不占搬运 RAM。更新内置资产的唯一方式是随新版固件/OTA 整体更新，上位机不单独下发片内素材。
-- **资产目录**：段首放只读目录 `builtin_asset_table_t`，按 `asset_id` 直查、不搜索，每项给相对段基址偏移、长度与 CRC32，资产体在目录后紧凑排列。
+- **资产目录**：段首放只读目录 `builtin_asset_table_t`，按 `asset_id` 直查、不搜索，每项给相对段基址偏移、长度与 CRC32，资产体在目录后紧凑排列；若资产体启用 LZ4 条带，`length/crc32` 口径对应目录中最终落盘的压缩资产体，解压结果不得改变目录长度或自身 CRC 字段。
 - **提示音参数化、不存音频**：蜂鸣器是无源电磁式、只能发 TMR PWM 频率，故“提示音”不是 PCM 采样，而是节拍参数 `builtin_buzz_pattern_t`（频率/占空/鸣停时长/重复次数），字节级占用极小；片外未来的“自创声音”同理只能是节拍参数、不支持录音（随闹钟二期，见 SCENE 分册 6.4、第 13 章）。
-- **画面省空间**：内置画面优先 IDX8/IDX4＋调色板或 LZ4 压缩（压缩规则同 5.4.1），避免吃紧片内。
+- **画面省空间**：单色内置画面一期已定稿 `BUILTIN_ASSET_PIXFMT_MONO1_RLE_PAL2(=2)`——1bpp 索引叠加 2 色 RGB565 调色板再做位游程压缩，全屏四张素材实测由 30816B 压到 5923B（约 19%），格式细则见本节末“MONO1_RLE_PAL2 资产体定稿”；后续若需要灰阶或彩色画面，再按 5.4.1 上 IDX8/IDX4＋调色板或 LZ4 条带，不在目录项里预留运行时开关。
 - **容量红线**：app（`.text/.rodata`，含 `.builtin_assets`）受片外 OTA 区 256KiB 镜像上限约束（见 5.8），内置资产与代码共享该预算；M0 拿到链接脚本与 map 后必须核对 `.builtin_assets` 体积与总和，红线以语义化宏 `BUILTIN_ASSETS_MAX_BYTES` 占位并标 `TODO(M0)`，不预设数字；若 map 显示贴线，二期再评估独立资产区，一期不做运行时可写片内分区。
+- **素材来源与构建转换**：内置画面的美术源统一放 `software/assets/`，现有四张均为 428×142、32bpp ARGB 的横屏全屏源——`booting.png`（开机，资源 ID 1）、`clock.png`（对时/时钟，资源 ID 4）、`maintenance.png`（维护画面，资源 ID 3；通用错误 ID 2 一期复用该资产）、`scene_invalid.png`（场景载入失败提示，对应资源 ID 5）；构建期由 `software/tools/build_static_assets.py` 逆时针旋转为 NV3007 原生纵向 142×428，先按亮度阈值（与历史 1bpp-MSB 同一规则，透明或亮度 &lt;128 为索引 0、否则索引 1）二值化，再按本节末定稿打包为 MONO1_RLE_PAL2 资产体；未压缩单张 MONO1 为 `ceil(142/8)*428=7704B`、四张合计 30816B，RLE 打包后实测合计 5923B（含每张 5B 色板头）；目录项 `pixfmt=2`、`length/crc32` 记录压缩资产体口径，通用错误/维护两个资源 ID 共用同一份维护资产体。美术源允许携带文字抗锯齿灰阶（实测每张含数十到上百种过渡色），灰阶在二值化阶段按同一阈值归并、视觉与历史 MONO1 资产一致；若后续画面需要灰阶或彩色，再按 5.4.1 改为真实帧/条带格式，不在本期目录项里预留运行时开关。源文件名必须使用规范 ASCII（`maintenance.png`），不得夹带零宽字符等不可见码位，避免构建脚本引用失配。
 
 ```c
 /* builtin_assets.h —— 片内只读固化资产，落链接段 .builtin_assets，随固件烧录、运行期只读 */
 #define BUILTIN_ASSET_ID_BOOT_SPLASH   1u   /* 开机画面 */
-#define BUILTIN_ASSET_ID_ERROR         2u   /* 通用错误画面 */
-#define BUILTIN_ASSET_ID_MAINTENANCE   3u   /* 整库重灌维护画面（见 5.7），不依赖片外精灵区 */
+#define BUILTIN_ASSET_ID_ERROR         2u   /* 通用错误画面；一期没有独立源图，运行时复用 maintenance.png 构建的维护画面作为兜底，不单独新增协议接口 */
+#define BUILTIN_ASSET_ID_MAINTENANCE   3u   /* 维护画面：整库重灌（5.7）与空库/无可用场景（见下“空库维护画面”）共用，不依赖片外精灵区 */
 #define BUILTIN_ASSET_ID_RTC_NEED_SYNC 4u   /* “需要对时”提示画面 */
-/* 5.. 预留 */
+#define BUILTIN_ASSET_ID_SCENE_LOAD_FAIL 5u /* “场景载入失败”全屏提示画面（源素材 scene_invalid.png，428×142）：valid=1 但 magic/CRC 损坏时显示 */
+/* 6.. 预留：一期不分配数字/单位 glyph 保底表，避免占用片内只读段；
+   单位 ℃/℉ 等 glyph 属片外普通资源、由上位机在素材中保证，
+   缺失或格号越界按 SCENE 6.3 静默留空并输出 LOG_WARN，不进 builtin */
 
 typedef struct __attribute__((packed)) {
     uint16_t asset_id;     /* BUILTIN_ASSET_ID_* */
@@ -43,6 +47,17 @@ typedef struct __attribute__((packed)) {
     /* 其后紧跟 count 个 builtin_asset_entry_t，再后是各资产体 */
 } builtin_asset_table_t;
 
+/* 画面像素格式：1=裸 1bpp-MSB 位图（legacy，解码器保留），2=MONO1_RLE_PAL2 */
+#define BUILTIN_ASSET_PIXFMT_MONO1_MSB       1u
+#define BUILTIN_ASSET_PIXFMT_MONO1_RLE_PAL2  2u
+
+/* pixfmt=2 资产体的固定 5B 头部，其后紧跟 RLE 游程流；与 bsp/builtin_rle_codec.h 同布局 */
+typedef struct __attribute__((packed)) {
+    uint16_t bg_rgb565;   /* 索引 0 颜色，u16 小端存储，上线高字节先发 */
+    uint16_t fg_rgb565;   /* 索引 1 颜色，u16 小端存储，上线高字节先发 */
+    uint8_t  flags;       /* bit0=首游程颜色索引，其余位保留且必须为 0 */
+} builtin_mono1_rle_header_t; /* 5B，静态断言与 BUILTIN_MONO1_RLE_HEADER_SIZE 相等 */
+
 /* 无源蜂鸣器提示音：仅频率/占空/节拍，无音频采样数据 */
 typedef struct __attribute__((packed)) {
     uint16_t freq_hz;      /* 0 表静音段 */
@@ -53,6 +68,16 @@ typedef struct __attribute__((packed)) {
 } builtin_buzz_pattern_t; /* 8B */
 /* BUILTIN_ASSETS_MAX_BYTES：语义化红线，M0 按 map 回填，确保 app+.builtin_assets ≤ 256KiB OTA 上限 */
 ```
+
+#### MONO1_RLE_PAL2 资产体定稿（pixfmt=2）
+
+- **物理布局**：`[u16 bg_rgb565 LE][u16 fg_rgb565 LE][u8 flags][RLE 游程流]`，前 5B 即 `builtin_mono1_rle_header_t`；目录项 `length/crc32` 覆盖“5B 头＋游程流”的完整资产体，5.4.2 的 builtin CRC 口径不变（crc 字段自身不计）。
+- **二值化与调色板取色（构建期、确定性、无运行时开关）**：旋转后像素按既有亮度公式 `(299R+587G+114B)/1000` 归类，alpha=0 或亮度 &lt;128 归索引 0、否则索引 1，bit 语义与 legacy MONO1_MSB 完全一致；两类像素分别统计 RGB565 众数作为 `bg_rgb565/fg_rgb565`，平局取先出现者；任一索引为空（全屏纯色）构建直接失败。RGB888→RGB565 全链路锁定**高位截断** `((R>>3)<<11)|((G>>2)<<5)|(B>>3)`，不做四舍五入，口径常量归构建器 `to_rgb565()`，上位机后续实现必须共用同一结果（D10）。
+- **游程流编码**：游程颜色由 `flags.bit0` 给定首段索引、之后逐段交替，流中不再携带颜色位；每段是一个 7-bit 小端变长整数（字节最高位 1=后续还有字节），数值为 `run_length-1`（最小游程 1）；按行主序逻辑像素编码、每行 142 个、不含行尾 padding 位，全屏总像素固定 60776。varint 封死 3 字节（60776 &lt; 2^17），第 4 字节即非法流。
+- **解码器与 RAM 预算**：纯逻辑解码器独立为 `bsp/builtin_rle_codec.{c,h}`，不依赖任何 BSP/硬件头，可直接进主机 gcc 单测；`builtin_asset_draw` 逐像素取色填入既有 284B 行带、凑满 142 个照常送 NV3007，解码状态全部为栈上标量，**不新增常驻 RAM、不开整帧缓冲**。
+- **损坏收口**：头部短于 5B、flags 保留位非 0、varint 越界或超过 3 字节、游程长度超过剩余像素、取满 60776 像素后流未恰好耗尽（截断或尾多字节），一律 `return false`，与既有绘制失败路径一致；CRC32 在校验阶段先于解码执行。
+- **legacy 兼容**：`BUILTIN_ASSET_PIXFMT_MONO1_MSB(=1)` 裸位图分支与长度硬校验永久保留，现有四张素材已全部迁移到 pixfmt=2；GLYPH1 字模 sheet 不属 builtin 资产、仍为 MONO1_MSB 裸格式，不受本次改动影响。
+- **golden 与对拍**：构建器每次产出后必须用内置 Python 镜像解码器还原并与二值化 bit 流、legacy MONO1 位图逐 bit 对拍；同一批手工向量由 `tests/unit/smartbar_builtin_rle_test.c`（C 解码器，注册进 run_host_tests）与 `smartbar_builtin_assets_test.py` 双端共享，任一口径漂移两侧同时失败。
 
 ### 5.2 片外分区表（64KiB 块对齐）
 
@@ -74,7 +99,7 @@ typedef struct __attribute__((packed)) {
 
 槽头 `slot_header_t` 为 20B：`magic / version / header_size / seq / payload_len / crc32`。魔印：SBC1=配置、SBS1=场景；`SBI1`（原索引槽）随定长槽方案停用，INDEX 分区一期不挂载；精灵描述槽区与数据区是定长数组、不带 A/B 槽头，其长期存放完整性由描述槽/数据对象/帧三级持久 CRC32 保证（见 5.4.2），RES 事务 END 的整包 CRC 只保证写入当刻正确、不能替代长期持久校验（见 5.5）。挂载只认 magic 正确且 CRC32 通过的副本，再选 `seq` 最大者；两份都坏时配置走出厂默认、精灵区按空库处理（NOR 擦除态全 `0xFF` 即空）。
 
-SCENE 槽在 20B 槽头后是 **16 条等长场景记录**（每条 `SCENE_RECORD_SIZE=3104B`），编号统一为 `scene_id=0..15`，第 `scene_id` 条首地址由 `SCENE_RECORD_ADDR(槽基址, scene_id)` 一次移位算出、槽内 O(1) 定位，供 SWITCH 分片加载直接寻址，不做搜索。这里存在**两级校验、职责不同**：槽头 `crc32` 覆盖整槽、配合 `seq` 决定 A/B 挂载哪一槽；每条记录头 `scene_desc_t.rec_magic/scene_valid/rec_crc32` 共同判定该场景“存不存在、完不完整”——`scene_valid=FALSE` 或 `rec_magic=0xFFFF` 即该编号为空场景，SWITCH 回 `ERR_NOT_FOUND`；魔印正确且有效标志为 TRUE，但记录 CRC 失败回 `ERR_FLASH`。受 NOR 4KiB 扇区擦除限制，记录之间共享扇区、无法只擦一条，故**写入仍按整槽 A/B 全量提交（见 5.5、6.1），记录级有效标志/魔印/CRC 只用于定位与有效性判定，不支持单场景独立擦写**。
+SCENE 槽在 20B 槽头后是 **16 条等长场景记录**（每条 `SCENE_RECORD_SIZE=3104B`），编号统一为 `scene_id=0..15`，第 `scene_id` 条首地址由 `SCENE_RECORD_ADDR(槽基址, scene_id)` 一次移位算出、槽内 O(1) 定位，供 SWITCH 分片加载直接寻址，不做搜索。这里存在**两级校验、职责不同**：槽头 `crc32` 覆盖整槽、配合 `seq` 决定 A/B 挂载哪一槽；每条记录头 `scene_desc_t.rec_magic/scene_valid/rec_crc32` 共同判定该场景“存不存在、完不完整”——`scene_valid` 是上位机启用开关、magic/CRC 是设备自检，两者正交：`scene_valid=FALSE` 或 `rec_magic=0xFFFF` 属“未启用/空”的正常状态，SWITCH 回 `ERR_NOT_FOUND` 并静默跳过、不告警；`scene_valid=TRUE` 但 `rec_magic≠SCENE_REC_MAGIC` 或记录 CRC 失败属“启用却损坏”，SWITCH 回 `ERR_FLASH` 并显示内置“场景载入失败”全屏提示画面（`BUILTIN_ASSET_ID_SCENE_LOAD_FAIL`，源 `scene_invalid.png`），设备不因上位机标 valid 而放行坏数据。受 NOR 4KiB 扇区擦除限制，记录之间共享扇区、无法只擦一条，故**写入仍按整槽 A/B 全量提交（见 5.5、6.1），记录级有效标志/魔印/CRC 只用于定位与有效性判定，不支持单场景独立擦写**。
 
 线路用 CRC16 求快，落盘统一 CRC32 防长期存放碰撞；CRC 只在挂载与 END 校验时计算，不在刷屏热路径。
 
@@ -191,10 +216,11 @@ RES 的 END CRC 只在写入当刻校验事务字节，无法发现 NOR 长期�
 - 采用无字典 LZ4：LZ4 预置字典上限 64KiB、超过全部 SRAM 且甜区不匹配，故一期不使用预置字典；压缩动画的数据体对象头、帧表与每帧条带偏移表布局已定稿，见 5.4.1，不依赖描述槽内额外索引字段；
 - 窗口 4KiB；动画各帧尺寸必须一致、逐帧独立 LZ4 压缩（每帧内再按 8 行条带独立成块），跳帧只解压目标帧/目标条带，定位链见 5.4.1；
 - 背景一期不压缩（IDX8/RGB565），换取像素字节级 O(1) 随机寻址；压缩背景条带化方案（8~16 行/strip 加偏移表）留二期；
-- 字库 512KiB：前 256KiB 为通用规范区（8105 字、定长记录、二分查表），后 256KiB 为专用扩展区；规范区只读、永不淘汰，缺字由设备发 0xF4 事件，上位机在线推送单字位图补入扩展区；
+- 字库 512KiB：前 256KiB 为通用规范区（8105 字、定长记录、二分查表），后 256KiB 为专用扩展区；规范区只读、永不淘汰，缺字由设备发 0xF4 事件，上位机在线推送单字位图补入扩展区；F4 仅针对 TEXT 字库缺字（可在线补字），RAW glyph 片外资源缺失或格号越出 sheet `frame_count` 不发 F4、不走补字事务，按 SCENE 6.3 静默留空并输出一条编译期可关的 `LOG_WARN` 串口诊断；
 - 扩展区一期采用环形追加 + 整扇区整理：补字顺序追加并登记扩展字索引，区满时按写入世代（FIFO）丢弃最旧字位、擦扇区重写，腾不出空间回 `ERR_NO_SPACE` 并告警；不维护 Flash 内 LRU 访问时间，LRU 淘汰留二期；
 - **补字走 RES zone=FONT_EXT，寻址键是 Unicode 码点**：协议侧 `type=RES_TYPE_FONT_GLYPH(0x10)`、`target_id` 一期固定 0、DATA 流内每个字模条目以 u32 codepoint 自描述（与 F4 缺字事件上报同键），物理落位由设备环形追加管理、上位机不指定扇区/绝对地址，水位与精灵区独立统计（协议字段与 `ALARM_FONT_EXT_FULL` 见 PROTOCOL 3.2.1/3.4.5）；**线路侧字模条目格式本期已冻结**：DATA 流内每条目为 10B `font_glyph_entry_wire_t` 头（codepoint/width/height/pixel_format/flags/bitmap_len）＋1bpp-MSB 位图，宽高 1~32、`bitmap_len==ceil(width/8)*height`，完整字段与逐条目校验见 PROTOCOL 3.2.1；**仅物理落位侧的扩展字索引项结构、FIFO 世代元数据存放位置与扇区打包格式不拍死，统一标 `TODO(M5)`，在 M5 字库专项连同规范区真实容量一起定稿**，编码前不得提前固定索引物理布局，协议已冻结码点寻址边界、线路条目字节排布与独立水位。
 - 容量红线：16px 1bpp 单字模 32B，8105 字需 259360B，而规范区仅 262144B、只剩 2784B，尚未计入区头与索引；M5 前必须用真实字库文件核算，放不下时调整字号/压缩或重新分区，不得默认 256KiB 必然容纳。参考估算（外部经验量级，非实测、仍以真实字库文件复核为准）：同样 16px 1bpp 下 3000 常用字约 3000×32=96000B≈94~96KiB，远低于 256KiB，常规字库并不紧张；真正贴线的是 8105 字满载，只有 32px 或更宽字模才可能突破 256KiB，故 M5 真实文件核算红线保留不放松。
+- **一期 Unicode 范围（已核对真实 Unifont 16.0.04）**：规范区基线由 `software/assets/8105.txt` 中的 8105 个《通用规范汉字表》汉字、ASCII `U+0020~U+007E`、℃ `U+2103`、℉ `U+2109` 组成；位图候选共 8202 个码点，实测位图有效载荷为 254640B，不含规范区索引、区头及补充平面字符。8105 集中有 7909 个 BMP 字、196 个补充平面字；Unifont 16.0.04 对该 196 字缺字，缺字清单随 `software/assets/UNIFONT16_MANIFEST.json` 固化，M5 不能仅按 `U+4E00~U+9FFF` 的连续范围假设 8105 已完整覆盖。中文标点 `U+3000~U+303F` 只进入后续范围候选，不放进上述位图基线；缺字不由固件猜测替代，优先留空并走既有 F4 补字或上位机整库重灌。
 
 ### 5.7 空间水位、孤儿与整库重灌（固件不搬运）
 
@@ -205,7 +231,7 @@ RES 的 END CRC 只在写入当刻校验事务字节，无法发现 NOR 长期�
 - CAP 上报的 `pool_free_bytes` 口径在此定死（对应 PROTOCOL 3.4.2）：**只统计精灵数据区，取值＝数据区当前空闲 128B 块数 ×128 的字节数**，不把描述槽余量并入、也不折算两区最小值；描述槽是否将耗尽由上面的 85% 水位 F5 告警独立表达。该字段仅给上位机作余量提示，真正能否下发仍以上位机对本地全量素材的容量求和预算＋BEGIN 固件硬校验双保险为准，避免上位机把单一字节数误当成两类资源都能满足的统一容量；
 - 回收唯一手段＝**上位机整库重灌（full reflash）**：素材本就由上位机全量持有，固件不做存活集就地搬运，标准序列如下，全程走全局单写事务互斥：
   1. 上位机经 CFG_SET 置维护标志 `CFG_MAINTENANCE`（落 CFG A/B，见 6.4），设备进入维护态、显示不依赖精灵区的内置维护画面，维护态下拒绝普通场景/精灵写事务；
-  2. 上位机规划存活集时必须覆盖 `MAX_SCENES`(16) 内**全部有效场景、而非仅当前显示场景**：枚举每条 `rec_magic` 有效的场景记录，沿其全部关系项 `def_slot` 递归保留 `data_block` 指向的数据块并去重，得到完整存活集；
+  2. 上位机规划存活集时必须覆盖 `MAX_SCENES`(16) 内**全部可加载场景、而非仅当前显示场景**：只枚举 `scene_valid=TRUE`、`rec_magic=SCENE_REC_MAGIC` 且记录 CRC/槽 CRC 完整的场景记录，跳过未启用/空记录和完整性损坏记录；沿其全部关系项 `def_slot` 递归保留 `data_block` 指向的数据块并去重，得到完整存活集；
   3. 整区擦除描述槽区与数据区后，用既有 RES 事务全量重写精灵描述槽/数据块，再把 16 条场景记录整槽写 SCENE 非活动槽（槽头 `seq+1`，各记录 `rec_magic/rec_crc32` 与槽头整槽 CRC 齐全）；
   4. SCENE A/B 翻转＋SCENE_REFRESH 挂载新库，自检通过后上位机清 `CFG_MAINTENANCE`，设备回到正常运行；
 - 断电与失败语义：维护标志持久在 CFG 区，重灌途中掉电/断线，重启后若读到维护标志且发现场景引用与描述槽/数据块 CRC 不一致，即停留在维护模式等待上位机重新整灌，**绝不挂载引用悬空的半成品场景**；正常运行期该标志恒为清零，普通掉电不进维护模式；
@@ -223,9 +249,17 @@ typedef enum {
 ```
 
   掉电恢复规则：开机读 `maintenance=0` 走 `NORMAL`；读到 `=1` 一律不挂载用户场景、直接进入内置维护画面（`MAINT_STATE_ENTER` 的恢复态），等待上位机**重新发起完整整灌**，固件不尝试从半截数据续传；只有 `VERIFY` 全部通过才允许清标志回 `NORMAL`。内置维护画面来自片内 `.builtin_assets`（见 5.1.1），在片外精灵区被擦空时仍可显示。
+- **空库维护画面（`maintenance=0` 的 NORMAL 态，务必与上面的整库重灌维护态区分）**：同一张 `BUILTIN_ASSET_ID_MAINTENANCE` 图有两个不同的进入来源。其一是本节的整库重灌：`maintenance=1` 显式维护态，拒绝普通场景/精灵写事务、走 `maint_state_t`、必须完整整灌并 VERIFY 通过才退出；其二是空库/无可用场景：`maintenance` 仍为 0，出厂复位后或场景被清空导致 16 条记录没有一个可加载（开机选默认场景或按键环扫落空）时显示同一幅图提示“需要维护/等待下发”，但**不置维护标志、不拒绝普通写事务**，USB/BLE 正常鉴权后可直接经 zone=SCENE/RES 写入，收到含至少一个可加载场景的整槽并 SCENE_REFRESH 成功即自动离开、无需整库重灌流程。纯空库（全部未启用/空）不告警；若环扫中遇到 `scene_valid=1` 却 magic/CRC 损坏的记录，叠显示内置“场景载入失败”全屏提示画面 `BUILTIN_ASSET_ID_SCENE_LOAD_FAIL` 并报 `ALARM_FLASH_FAULT`；若同一轮也找到可加载场景，下一次成功切换或 `SCENE_REFRESH` 成功后退出提示并加载可用场景，底层旧场景挂载不因失败被卸载。
 - 不新增协议命令：进入/退出维护复用 CFG_SET 的维护标志位，擦除与写入全部复用既有 RES BEGIN/DATA/END 与 SCENE A/B 路径，单写事务互斥与喂狗约束不变；
 - 冗余系数依据：描述槽 `64×16×2=2048` 用于吸收两次整灌之间的增量刷写碎片；若上位机每次都整区擦除全量重灌，运行期不留孤儿，实际 1.0~1.1× 即够，2× 是吸收增量碎片的保守值；
 - 放不下本次对象即回 `ERR_NO_SPACE`；水位百分比为编码初值，M4 压测后按实测回填。
+
+> **更改记录（2026-12-23，配合 host-app 上位机决策 D3）：一期上位机不调用本节整库重灌流程**
+>
+> - 本节冻结的维护标志、`maint_state_t` 状态机、掉电恢复规则与内置维护画面**全部仍按规格实现并保留**，固件侧不得删除或降级为桩；但浏览器上位机一期不发 `maintenance=1`、不编排存活集整灌，`CFG_SET` 中该位主机侧恒提交 0，PROTOCOL 3.4.4 已同步追加范围说明；
+> - 8MiB 整片 W25Q64 的全量刷新/维修重灌统一改由独立 Burner 维护固件经 USB CDC 绝对地址写入完成，协议见 `docs/BURNER_PROTOCOL.md`；Burner 不理解本节任何分区/A-B/魔印语义，两条路径在产品流程上互斥、在代码上不共享事务状态机；
+> - F5 `ALARM_STORAGE_FULL` 水位告警机制不变；一期上位机收到该告警后的引导动作是提示用户走 Burner 维修流程，而非在线触发本节整灌；
+> - 本节流程何时对主机重新启用（二期）以 host-app `docs/DECISIONS.md` 后续决策为准，固件无需预留额外接口。
 
 ### 5.8 OTA 镜像与回滚
 
